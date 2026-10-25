@@ -33,6 +33,8 @@
 
 use gitindex
 use gitref
+use gitobj
+use gitpack
 
 // An open repository.
 //

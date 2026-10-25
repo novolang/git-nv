@@ -19,6 +19,9 @@ use std.test
 use std.list
 use gitwork
 use diffscript
+use gitindex
+use gitobj
+use gitrepo
 
 fn rules(text: Str) -> [GitIgnoreFile]
     [gitwork.parse_gitignore("", text)]

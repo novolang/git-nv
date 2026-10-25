@@ -43,6 +43,10 @@
 // `staged` is HEAD against the index; `unstaged` is the index against
 // the working tree.  Both, always, because a path is routinely in two
 // different states at once.
+use gitindex
+use gitobj
+use gitrepo
+
 pub struct GitStatusEntry
     path: Str
     staged: GitChange

@@ -44,6 +44,8 @@
 // `peeled` is what the server sends for an annotated tag when the
 // client asked for it — and asking is one word in the request, so a
 // client that did not has to fetch every tag object to find the commits.
+use gitobj
+
 pub struct GitRemoteRef
     name: Str
     oid: GitOid
