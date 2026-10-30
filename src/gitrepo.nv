@@ -1,7 +1,5 @@
 // gitrepo.nv — the half that touches the disk.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `[fs]` AND NOTHING ELSE.  Every row in this module is exactly `[fs]`:
 // opening a directory, reading a file, writing one.  The four modules
 // this one calls into — `gitobj`, `gitpack`, `gitref`, `gitindex` —
@@ -11,9 +9,10 @@
 // A REPOSITORY IS FOUND, NOT CONFIGURED.  `discover` walks upward from a
 // directory looking for `.git`, which is what every git command does and
 // what a tool that took a path as a flag makes its users type.  It stops
-// at a filesystem boundary and at `$GIT_CEILING_DIRECTORIES`, because
-// walking up out of a home directory into a shared mount is how a tool
-// ends up reading somebody else's repository.
+// at the root and at `$GIT_CEILING_DIRECTORIES`, because walking up out
+// of a home directory into a shared mount is how a tool ends up reading
+// somebody else's repository.  The standard library reports no device
+// number, so a change of filesystem does not stop it.
 //
 // `.git` IS NOT ALWAYS A DIRECTORY.  In a worktree and in a submodule it
 // is a FILE containing `gitdir: <path>`, and a tool that assumed a
@@ -31,6 +30,15 @@
 // caller, at a moment it chooses.  A reader that re-read `packed-refs`
 // per lookup is the shape that makes a `log` walk quadratic.
 
+use std.bytes
+use std.env
+use std.fs
+use std.list
+use std.path
+use std.str
+use flate
+use deflate
+use inflate
 use gitindex
 use gitref
 use gitobj
@@ -44,6 +52,9 @@ use gitpack
 pub struct GitRepo
     // The `.git` directory itself, after following a `gitdir:` file.
     git_dir: Str
+    // The directory that holds the objects, `packed-refs` and the shared
+    // refs: `git_dir` itself, except in a linked worktree.
+    common_dir: Str
     // The directory the files live in.  Empty for a bare repository,
     // which is what a server has and what `novo pkg add`'s cache
     // clones.
@@ -62,6 +73,8 @@ pub struct GitPackFile
     pack_path: Str
     index_path: Str
     index: GitPackIndex
+    // The `.idx` file's bytes, which `gitpack.offset_of` searches.
+    index_bytes: Bytes
 
 // Why a repository could not be opened or read.
 //
@@ -93,6 +106,11 @@ pub enum GitRepoFault
     GitCorruptObject(oid: Str, cause: GitObjFault)
     // A pack refused to yield an object.
     GitCorruptPack(path: Str, cause: GitPackFault)
+    // A ref name that may not be written: one `check_ref_format` rejects,
+    // or one outside `refs/`.  `reason` is the rule, in words.
+    GitBadRefName(name: Str, reason: Str)
+    // The index file did not parse.
+    GitCorruptIndex(path: Str, cause: GitIndexFault)
 
 // The standard `Error` implementation.
 impl Error for GitRepoFault
@@ -102,24 +120,34 @@ impl Error for GitRepoFault
     // count, because both are what a person needs to type the next
     // command.
     fn message(self) -> Str
-        todo("git-nv.gitrepo.GitRepoFault.message")
+        match self
+            GitNoRepository(from)             => "git: no repository at or above ${from}"
+            GitBadGitdirFile(path, points_to) => "git: ${path} says the repository is at ${points_to}, and it is not there"
+            GitReadFailed(path, _)            => "git: could not read ${path}"
+            GitWriteFailed(path, _)           => "git: could not write ${path}"
+            GitObjectNotFound(oid)            => "git: no object ${oid}"
+            GitAmbiguousOid(prefix, count)    => "git: ${count} objects begin ${prefix}"
+            GitBadAlternate(path)             => "git: ${path} is not a usable alternate object store"
+            GitCorruptObject(oid, cause)      => "git: object ${oid} is damaged: ${cause.message()}"
+            GitCorruptPack(path, cause)       => "git: pack ${path} is damaged: ${cause.message()}"
+            GitBadRefName(name, reason)       => "git: ${name} cannot be written as a ref: ${reason}"
+            GitCorruptIndex(path, cause)      => "git: index ${path} is damaged: ${cause.message()}"
 
 // Find the repository containing this directory.
 //
-// Walks upward, follows a `gitdir:` file, stops at a filesystem
-// boundary.  Answers the `.git` path; `open` is the call that reads it.
+// Walks upward, follows a `gitdir:` file, stops at a ceiling directory.  Answers the `.git` path; `open` is the call that reads it.
 //
 // ```novo
 // use gitrepo
 //
-// fn find(here: Str) -> Result<Str, GitRepoFault> [fs]
+// fn find(here: Str) -> Result<Str, GitRepoFault> [fs, io]
 //     gitrepo.discover(here)
 //
 // fn main() [io]
 //     println("where the repository is")
 // ```
-pub fn discover(from: Str) -> Result<Str, GitRepoFault> [fs]
-    todo("git-nv.gitrepo.discover")
+pub fn discover(from: Str) -> Result<Str, GitRepoFault> [fs, io]
+    climb(path.normalize(path.absolute(from)), ceiling_dirs(), from)
 
 // Open the repository at this `.git` path.
 //
@@ -130,14 +158,64 @@ pub fn discover(from: Str) -> Result<Str, GitRepoFault> [fs]
 // ```novo
 // use gitrepo
 //
-// fn load(git_dir: Str) -> Result<GitRepo, GitRepoFault> [fs]
+// fn load(git_dir: Str) -> Result<GitRepo, GitRepoFault> [fs, io]
 //     gitrepo.open(git_dir)
 //
 // fn main() [io]
 //     println("a repository, open")
 // ```
 pub fn open(git_dir: Str) -> Result<GitRepo, GitRepoFault> [fs]
-    todo("git-nv.gitrepo.open")
+    if not is_git_dir(git_dir) and not (fs.is_file(git_dir + "/HEAD") and fs.is_dir(common_of(git_dir) + "/objects"))
+        return Err(GitNoRepository(git_dir))
+    let common = common_of(git_dir)
+    let config = fs.read_or(common + "/config", "")
+    let algo = if config_value(config, "extensions", "objectformat") == "sha256"
+        GitSha256
+    else
+        GitSha1
+    var dirs = [common + "/objects"]
+    var alternates: [Str] = []
+    var queue = [common + "/objects"]
+    var guard = 0
+    while list.len(queue) > 0 and guard < 32
+        guard = guard + 1
+        let here = queue[0]
+        queue = queue[1:]
+        let text = fs.read_or(here + "/info/alternates", "")
+        for line in str.lines(text)
+            let entry = str.trim(line)
+            if entry != "" and not str.starts_with(entry, "#")
+                let resolved = if path.is_abs(entry)
+                    path.normalize(entry)
+                else
+                    path.normalize(here + "/" + entry)
+                if not fs.is_dir(resolved) or resolved == common + "/objects"
+                    return Err(GitBadAlternate(resolved))
+                if not list.contains(dirs, resolved)
+                    list.push(dirs, resolved)
+                    list.push(alternates, resolved)
+                    list.push(queue, resolved)
+    var packs: [GitPackFile] = []
+    for d in dirs
+        for name in sorted_names(d + "/pack")
+            if str.ends_with(name, ".idx")
+                let ipath = d + "/pack/" + name
+                let ppath = str.slice(ipath, 0, str.len(ipath) - 4) + ".pack"
+                if fs.is_file(ppath)
+                    let idx = match fs.read_bytes(ipath)
+                        Some(b) => b
+                        None    =>
+                            return Err(GitReadFailed(ipath, IoOther("unreadable")))
+                    match gitpack.parse_index(idx, algo)
+                        Ok(ix) => list.push(packs, GitPackFile { pack_path: ppath,
+                            index_path: ipath,
+                            index: ix,
+                            index_bytes: idx })
+                        Err(e) =>
+                            return Err(GitCorruptPack(ipath, e))
+    let work = work_dir_of(git_dir, config)
+    Ok(GitRepo { git_dir: git_dir, common_dir: common, work_dir: work, algo: algo, packs: packs,
+                 alternates: alternates, is_bare: work == "" })
 
 // Discover and open in one call.
 //
@@ -146,14 +224,15 @@ pub fn open(git_dir: Str) -> Result<GitRepo, GitRepoFault> [fs]
 // ```novo
 // use gitrepo
 //
-// fn here() -> Result<GitRepo, GitRepoFault> [fs]
+// fn here() -> Result<GitRepo, GitRepoFault> [fs, io]
 //     gitrepo.open_from(".")
 //
 // fn main() [io]
 //     println("the repository this program is standing in")
 // ```
-pub fn open_from(from: Str) -> Result<GitRepo, GitRepoFault> [fs]
-    todo("git-nv.gitrepo.open_from")
+pub fn open_from(from: Str) -> Result<GitRepo, GitRepoFault> [fs, io]
+    let dir = discover(from)!
+    open(dir)
 
 // Read one object: its kind and its payload.
 //
@@ -164,14 +243,32 @@ pub fn open_from(from: Str) -> Result<GitRepo, GitRepoFault> [fs]
 // ```novo
 // use gitrepo
 //
-// fn load(r: GitRepo, o: GitOid) -> Result<GitObject, GitRepoFault> [fs]
+// fn load(r: GitRepo, o: GitOid) -> Result<GitObject, GitRepoFault> [fs, io]
 //     gitrepo.read_object(r, o)
 //
 // fn main() [io]
 //     println("an object, from wherever it is")
 // ```
 pub fn read_object(r: GitRepo, o: GitOid) -> Result<GitObject, GitRepoFault> [fs]
-    todo("git-nv.gitrepo.read_object")
+    read_inner(r, o, 0)
+
+fn read_inner(r: GitRepo, o: GitOid, depth: Int) -> Result<GitObject, GitRepoFault>
+    for d in object_dirs(r)
+        match read_loose(d, o)
+            Some(framed) =>
+                match gitobj.unframe(framed)
+                    Ok(f)  =>
+                        return Ok(GitObject { kind: f.kind,
+                            payload: bytes.slice(framed, f.payload_at, f.payload_at + f.payload_len) })
+                    Err(e) =>
+                        return Err(GitCorruptObject(gitobj.oid_hex(o), e))
+            None         => ()
+    for p in r.packs
+        match gitpack.offset_of(p.index, p.index_bytes, o)
+            Some(at) =>
+                return read_packed(r, p, at, depth)
+            None     => ()
+    Err(GitObjectNotFound(gitobj.oid_hex(o)))
 
 // An object as it came out of the store.
 pub struct GitObject
@@ -189,28 +286,49 @@ pub struct GitObject
 // ```novo
 // use gitrepo
 //
-// fn about(r: GitRepo, o: GitOid) -> Result<(GitObjKind, Int), GitRepoFault> [fs]
+// fn about(r: GitRepo, o: GitOid) -> Result<(GitObjKind, Int), GitRepoFault> [fs, io]
 //     gitrepo.object_info(r, o)
 //
 // fn main() [io]
 //     println("what an object is, without reading it")
 // ```
 pub fn object_info(r: GitRepo, o: GitOid) -> Result<(GitObjKind, Int), GitRepoFault> [fs]
-    todo("git-nv.gitrepo.object_info")
+    info_inner(r, o, 0)
+
+fn info_inner(r: GitRepo, o: GitOid, depth: Int) -> Result<(GitObjKind, Int), GitRepoFault>
+    if depth > 60
+        return Err(GitCorruptObject(gitobj.oid_hex(o), GitTruncated(0, 0)))
+    for d in object_dirs(r)
+        match loose_header(d, o)!
+            Some(h) =>
+                return Ok(h)
+            None    => ()
+    for p in r.packs
+        match gitpack.offset_of(p.index, p.index_bytes, o)
+            Some(at) =>
+                return packed_info(r, p, at, depth)
+            None     => ()
+    Err(GitObjectNotFound(gitobj.oid_hex(o)))
 
 // Is this object in the store at all?
 //
 // ```novo
 // use gitrepo
 //
-// fn here(r: GitRepo, o: GitOid) -> Bool [fs]
+// fn here(r: GitRepo, o: GitOid) -> Bool [fs, io]
 //     gitrepo.has_object(r, o)
 //
 // fn main() [io]
 //     println("whether an object is present")
 // ```
 pub fn has_object(r: GitRepo, o: GitOid) -> Bool [fs]
-    todo("git-nv.gitrepo.has_object")
+    for d in object_dirs(r)
+        if fs.is_file(loose_path(d, o))
+            return true
+    for p in r.packs
+        if gitpack.offset_of(p.index, p.index_bytes, o) != None
+            return true
+    false
 
 // Write an object into the loose store, answering its id.
 //
@@ -225,7 +343,7 @@ pub fn has_object(r: GitRepo, o: GitOid) -> Bool [fs]
 // ```novo
 // use gitrepo
 //
-// fn store(r: GitRepo, payload: Bytes) -> Result<GitOid, GitRepoFault> [fs]
+// fn store(r: GitRepo, payload: Bytes) -> Result<GitOid, GitRepoFault> [fs, io]
 //     gitrepo.write_object(r, GitKindBlob, payload)
 //
 // fn main() [io]
@@ -233,7 +351,21 @@ pub fn has_object(r: GitRepo, o: GitOid) -> Bool [fs]
 // ```
 pub fn write_object(r: GitRepo, kind: GitObjKind,
                     payload: Bytes) -> Result<GitOid, GitRepoFault> [fs]
-    todo("git-nv.gitrepo.write_object")
+    let id = gitobj.oid_of(kind, payload, r.algo)
+    if has_object(r, id)
+        return Ok(id)
+    let target = loose_path(r.common_dir + "/objects", id)
+    let dir = path.dirname(target)
+    if not fs.mkdir_all(dir)
+        return Err(GitWriteFailed(dir, IoOther("cannot create directory")))
+    let packed = deflate.compress(gitobj.framed(kind, payload), ZlibWrapped, flate.balanced())
+    let temp = dir + "/tmp_obj_" + gitobj.oid_hex(id)
+    if not fs.write(temp, bytes.to_str(packed))
+        return Err(GitWriteFailed(temp, IoOther("cannot write")))
+    if not fs.rename(temp, target)
+        fs.delete(temp)
+        return Err(GitWriteFailed(target, IoOther("cannot rename")))
+    Ok(id)
 
 // Every ref the repository has, loose and packed, merged.
 //
@@ -242,14 +374,24 @@ pub fn write_object(r: GitRepo, kind: GitObjKind,
 // ```novo
 // use gitrepo
 //
-// fn all(r: GitRepo) -> Result<[GitRef], GitRepoFault> [fs]
+// fn all(r: GitRepo) -> Result<[GitRef], GitRepoFault> [fs, io]
 //     gitrepo.refs(r)
 //
 // fn main() [io]
 //     println("every ref, once each")
 // ```
 pub fn refs(r: GitRepo) -> Result<[GitRef], GitRepoFault> [fs]
-    todo("git-nv.gitrepo.refs")
+    var loose: [GitRef] = []
+    let head_text = fs.read_or(r.git_dir + "/HEAD", "")
+    if head_text != ""
+        match gitref.parse_loose_ref("HEAD", head_text, r.algo)
+            Ok(h)  => list.push(loose, h)
+            Err(_) => ()
+    collect_loose(r, "refs", var loose)
+    let packed_text = fs.read_or(r.common_dir + "/packed-refs", "")
+    match gitref.parse_packed_refs(packed_text, r.algo)
+        Ok(p)  => Ok(gitref.merge_sources(loose, p))
+        Err(_) => Err(GitReadFailed(r.common_dir + "/packed-refs", IoOther("malformed")))
 
 // The object a ref names, following symbolic refs.
 //
@@ -260,14 +402,15 @@ pub fn refs(r: GitRepo) -> Result<[GitRef], GitRepoFault> [fs]
 // ```novo
 // use gitrepo
 //
-// fn at(r: GitRepo, name: Str) -> Result<?GitOid, GitRepoFault> [fs]
+// fn at(r: GitRepo, name: Str) -> Result<?GitOid, GitRepoFault> [fs, io]
 //     gitrepo.resolve_ref(r, name)
 //
 // fn main() [io]
 //     println("the commit a ref names")
 // ```
 pub fn resolve_ref(r: GitRepo, name: Str) -> Result<?GitOid, GitRepoFault> [fs]
-    todo("git-nv.gitrepo.resolve_ref")
+    let all = refs(r)!
+    Ok(gitref.resolve(all, name))
 
 // Point a ref at an object.
 //
@@ -279,14 +422,48 @@ pub fn resolve_ref(r: GitRepo, name: Str) -> Result<?GitOid, GitRepoFault> [fs]
 // ```novo
 // use gitrepo
 //
-// fn move_to(r: GitRepo, o: GitOid) -> Result<Unit, GitRepoFault> [fs]
+// fn move_to(r: GitRepo, o: GitOid) -> Result<Unit, GitRepoFault> [fs, io]
 //     gitrepo.write_ref(r, "refs/heads/main", o)
 //
 // fn main() [io]
 //     println("a ref, moved")
 // ```
 pub fn write_ref(r: GitRepo, name: Str, o: GitOid) -> Result<Unit, GitRepoFault> [fs]
-    todo("git-nv.gitrepo.write_ref")
+    let faults = gitref.check_ref_format(name)
+    if list.len(faults) > 0
+        return Err(GitBadRefName(name, faults[0].message()))
+    if name != "HEAD" and not str.starts_with(name, "refs/")
+        return Err(GitBadRefName(name, "a ref lives under refs/, or is HEAD"))
+    var target = name
+    var hops = 0
+    while hops < 5
+        let base = if target == "HEAD"
+            r.git_dir
+        else
+            r.common_dir
+        let text = fs.read_or(base + "/" + target, "")
+        if str.starts_with(text, "ref:")
+            target = str.trim(str.slice(text, 4, str.len(text)))
+            hops = hops + 1
+            if target != "HEAD" and not str.starts_with(target, "refs/") or list.len(gitref.check_ref_format(target)) > 0
+                return Err(GitBadRefName(target, "a symbolic ref points outside refs/"))
+        else
+            hops = 5
+    let base2 = if target == "HEAD"
+        r.git_dir
+    else
+        r.common_dir
+    let file = base2 + "/" + target
+    let dir = path.dirname(file)
+    if not fs.mkdir_all(dir)
+        return Err(GitWriteFailed(dir, IoOther("cannot create directory")))
+    let temp = file + ".lock"
+    if not fs.write(temp, gitobj.oid_hex(o) + "\n")
+        return Err(GitWriteFailed(temp, IoOther("cannot write")))
+    if not fs.rename(temp, file)
+        fs.delete(temp)
+        return Err(GitWriteFailed(file, IoOther("cannot rename")))
+    Ok(())
 
 // The repository's index.
 //
@@ -297,14 +474,25 @@ pub fn write_ref(r: GitRepo, name: Str, o: GitOid) -> Result<Unit, GitRepoFault>
 // ```novo
 // use gitrepo
 //
-// fn staged(r: GitRepo) -> Result<GitLoadedIndex, GitRepoFault> [fs]
+// fn staged(r: GitRepo) -> Result<GitLoadedIndex, GitRepoFault> [fs, io]
 //     gitrepo.read_index(r)
 //
 // fn main() [io]
 //     println("what is staged")
 // ```
 pub fn read_index(r: GitRepo) -> Result<GitLoadedIndex, GitRepoFault> [fs]
-    todo("git-nv.gitrepo.read_index")
+    let file = r.git_dir + "/index"
+    match fs.read_bytes(file)
+        None      =>
+            let empty = gitindex.empty(2, r.algo)
+            Ok(GitLoadedIndex { index: empty, bytes: bytes.zeros(0), mtime_seconds: 0, mtime_nanos: 0 })
+        Some(raw) =>
+            match gitindex.parse(raw, r.algo)
+                Ok(ix) => Ok(GitLoadedIndex { index: ix,
+                    bytes: ix.paths,
+                    mtime_seconds: fs.file_mtime(file) ?? 0,
+                    mtime_nanos: 0 })
+                Err(e) => Err(GitCorruptIndex(file, e))
 
 // An index and the bytes its paths point into.
 pub struct GitLoadedIndex
@@ -324,14 +512,22 @@ pub struct GitLoadedIndex
 // ```novo
 // use gitrepo
 //
-// fn full(r: GitRepo) -> Result<GitOid, GitRepoFault> [fs]
+// fn full(r: GitRepo) -> Result<GitOid, GitRepoFault> [fs, io]
 //     gitrepo.resolve_abbrev(r, "4bf92f3")
 //
 // fn main() [io]
 //     println("the object an abbreviated id means")
 // ```
 pub fn resolve_abbrev(r: GitRepo, prefix: Str) -> Result<GitOid, GitRepoFault> [fs]
-    todo("git-nv.gitrepo.resolve_abbrev")
+    let digits = str.len(prefix)
+    if digits < 4 or digits > 2 * gitobj.oid_width(r.algo) or not is_hex(prefix)
+        return Err(GitObjectNotFound(prefix))
+    let found = candidates(r, prefix)
+    if list.len(found) == 0
+        return Err(GitObjectNotFound(prefix))
+    if list.len(found) > 1
+        return Err(GitAmbiguousOid(prefix, list.len(found)))
+    Ok(gitobj.oid_of_hex(found[0], r.algo) ?? gitobj.null_oid(r.algo))
 
 // The shortest prefix of this id that names it uniquely here.
 //
@@ -342,14 +538,23 @@ pub fn resolve_abbrev(r: GitRepo, prefix: Str) -> Result<GitOid, GitRepoFault> [
 // ```novo
 // use gitrepo
 //
-// fn short(r: GitRepo, o: GitOid) -> Result<Str, GitRepoFault> [fs]
+// fn short(r: GitRepo, o: GitOid) -> Result<Str, GitRepoFault> [fs, io]
 //     gitrepo.shortest_unique(r, o, 7)
 //
 // fn main() [io]
 //     println("an id, as short as it can safely be")
 // ```
 pub fn shortest_unique(r: GitRepo, o: GitOid, minimum: Int) -> Result<Str, GitRepoFault> [fs]
-    todo("git-nv.gitrepo.shortest_unique")
+    let hex = gitobj.oid_hex(o)
+    if not has_object(r, o)
+        return Err(GitObjectNotFound(hex))
+    var n = if minimum < 1
+        1
+    else
+        minimum
+    while n < str.len(hex) and list.len(candidates(r, str.slice(hex, 0, n))) > 1
+        n = n + 1
+    Ok(str.slice(hex, 0, n))
 
 // The commit `HEAD` is at, and the branch it is on.
 //
@@ -361,14 +566,21 @@ pub fn shortest_unique(r: GitRepo, o: GitOid, minimum: Int) -> Result<Str, GitRe
 // ```novo
 // use gitrepo
 //
-// fn where_we_are(r: GitRepo) -> Result<GitHead, GitRepoFault> [fs]
+// fn where_we_are(r: GitRepo) -> Result<GitHead, GitRepoFault> [fs, io]
 //     gitrepo.head(r)
 //
 // fn main() [io]
 //     println("what HEAD is")
 // ```
 pub fn head(r: GitRepo) -> Result<GitHead, GitRepoFault> [fs]
-    todo("git-nv.gitrepo.head")
+    let text = str.trim(fs.read_or(r.git_dir + "/HEAD", ""))
+    if str.starts_with(text, "ref:")
+        let branch = str.trim(str.slice(text, 4, str.len(text)))
+        let commit = resolve_ref(r, branch)!
+        return Ok(GitHead { branch: branch, commit: commit, detached: false })
+    match gitobj.oid_of_hex(text, r.algo)
+        Some(o) => Ok(GitHead { branch: "", commit: Some(o), detached: true })
+        None    => Err(GitReadFailed(r.git_dir + "/HEAD", IoOther("malformed")))
 
 // Where `HEAD` is.
 pub struct GitHead
@@ -391,7 +603,7 @@ pub struct GitHead
 // ```novo
 // use gitrepo
 //
-// fn history(r: GitRepo, tip: GitOid) -> Result<GitLogPage, GitRepoFault> [fs]
+// fn history(r: GitRepo, tip: GitOid) -> Result<GitLogPage, GitRepoFault> [fs, io]
 //     gitrepo.log(r, [tip], 50, None)
 //
 // fn main() [io]
@@ -399,7 +611,44 @@ pub struct GitHead
 // ```
 pub fn log(r: GitRepo, tips: [GitOid], limit: Int,
            after: ?GitLogCursor) -> Result<GitLogPage, GitRepoFault> [fs]
-    todo("git-nv.gitrepo.log")
+    var pending: [GitLogEntry] = []
+    var seen = HashSet.new()
+    var seen_list: [GitOid] = []
+    match after
+        Some(c) =>
+            for o in c.seen
+                seen.insert(gitobj.oid_hex(o))
+                list.push(seen_list, o)
+            for o in c.frontier
+                list.push(pending, log_entry(r, o)!)
+        None    =>
+            for o in tips
+                if not seen.contains(gitobj.oid_hex(o))
+                    seen.insert(gitobj.oid_hex(o))
+                    list.push(seen_list, o)
+                    list.push(pending, log_entry(r, o)!)
+    var page: [GitLogEntry] = []
+    while list.len(page) < limit and list.len(pending) > 0
+        var best = 0
+        for i in 1..list.len(pending)
+            if pending[i].commit.committer.when_unix > pending[best].commit.committer.when_unix
+                best = i
+        let entry = pending[best]
+        pending = list.concat(pending[:best], pending[best + 1:])
+        for p in entry.commit.parents
+            if not seen.contains(gitobj.oid_hex(p))
+                seen.insert(gitobj.oid_hex(p))
+                list.push(seen_list, p)
+                list.push(pending, log_entry(r, p)!)
+        list.push(page, entry)
+    var frontier: [GitOid] = []
+    for e in pending
+        list.push(frontier, e.oid)
+    let next = if list.len(frontier) == 0
+        None
+    else
+        Some(GitLogCursor { frontier: frontier, seen: seen_list })
+    Ok(GitLogPage { commits: page, next: next })
 
 // A page of history, and where to continue.
 pub struct GitLogPage
@@ -432,14 +681,34 @@ pub struct GitLogCursor
 // ```novo
 // use gitrepo
 //
-// fn tree(r: GitRepo, o: GitOid) -> Result<GitOid, GitRepoFault> [fs]
+// fn tree(r: GitRepo, o: GitOid) -> Result<GitOid, GitRepoFault> [fs, io]
 //     gitrepo.peel_to_tree(r, o)
 //
 // fn main() [io]
 //     println("the tree something names")
 // ```
 pub fn peel_to_tree(r: GitRepo, o: GitOid) -> Result<GitOid, GitRepoFault> [fs]
-    todo("git-nv.gitrepo.peel_to_tree")
+    var cur = o
+    for _ in 0..16
+        let obj = read_object(r, cur)!
+        match obj.kind
+            GitKindTree   =>
+                return Ok(cur)
+            GitKindCommit =>
+                match gitobj.parse_commit(obj.payload)
+                    Ok(c)  =>
+                        return Ok(c.tree)
+                    Err(e) =>
+                        return Err(GitCorruptObject(gitobj.oid_hex(cur), e))
+            GitKindTag    =>
+                match gitobj.parse_tag(obj.payload)
+                    Ok(t)  =>
+                        cur = t.target
+                    Err(e) =>
+                        return Err(GitCorruptObject(gitobj.oid_hex(cur), e))
+            GitKindBlob   =>
+                return Err(GitCorruptObject(gitobj.oid_hex(cur), GitUnknownKind(0, "blob")))
+    Err(GitCorruptObject(gitobj.oid_hex(o), GitUnknownKind(0, "tag chain")))
 
 // The object at a path inside a tree.
 //
@@ -451,7 +720,7 @@ pub fn peel_to_tree(r: GitRepo, o: GitOid) -> Result<GitOid, GitRepoFault> [fs]
 // ```novo
 // use gitrepo
 //
-// fn at(r: GitRepo, tree: GitOid) -> Result<?GitTreeEntry, GitRepoFault> [fs]
+// fn at(r: GitRepo, tree: GitOid) -> Result<?GitTreeEntry, GitRepoFault> [fs, io]
 //     gitrepo.entry_at_path(r, tree, "src/main.nv")
 //
 // fn main() [io]
@@ -459,4 +728,288 @@ pub fn peel_to_tree(r: GitRepo, o: GitOid) -> Result<GitOid, GitRepoFault> [fs]
 // ```
 pub fn entry_at_path(r: GitRepo, tree: GitOid,
                      path: Str) -> Result<?GitTreeEntry, GitRepoFault> [fs]
-    todo("git-nv.gitrepo.entry_at_path")
+    var cur = tree
+    let parts = str.split(path, "/")
+    var found: ?GitTreeEntry = None
+    for i in 0..list.len(parts)
+        if parts[i] == ""
+            continue
+        let obj = read_object(r, cur)!
+        if obj.kind != GitKindTree
+            return Ok(None)
+        let t = match gitobj.parse_tree(obj.payload, r.algo)
+            Ok(t)  => t
+            Err(e) =>
+                return Err(GitCorruptObject(gitobj.oid_hex(cur), e))
+        found = None
+        for e in t.entries
+            if gitobj.span_str(obj.payload, e.name_at, e.name_len) == parts[i]
+                found = Some(e)
+        match found
+            None    =>
+                return Ok(None)
+            Some(e) =>
+                if i < list.len(parts) - 1
+                    if e.mode == 0o160000
+                        return Ok(None)
+                    cur = e.oid
+    Ok(found)
+
+// Helpers.  None of these is public.
+
+fn ceiling_dirs() -> [Str]
+    var out: [Str] = []
+    for part in str.split(env.get_or("GIT_CEILING_DIRECTORIES", ""), ":")
+        if part != ""
+            list.push(out, path.normalize(part))
+    out
+
+fn is_git_dir(dir: Str) -> Bool
+    fs.is_file(dir + "/HEAD") and fs.is_dir(dir + "/objects") and fs.is_dir(dir + "/refs")
+
+fn follow_gitdir_file(file: Str) -> Result<Str, GitRepoFault>
+    let text = str.trim(fs.read_or(file, ""))
+    if not str.starts_with(text, "gitdir:")
+        return Err(GitBadGitdirFile(file, text))
+    let target = str.trim(str.slice(text, 7, str.len(text)))
+    let resolved = if path.is_abs(target)
+        path.normalize(target)
+    else
+        path.normalize(path.dirname(file) + "/" + target)
+    if not fs.is_dir(resolved)
+        return Err(GitBadGitdirFile(file, target))
+    Ok(resolved)
+
+// The directory objects and shared refs live in: the `commondir` file of a
+// linked worktree names it, relative to the worktree's own directory.
+fn common_of(git_dir: Str) -> Str
+    let text = str.trim(fs.read_or(git_dir + "/commondir", ""))
+    if text == ""
+        return git_dir
+    if path.is_abs(text)
+        path.normalize(text)
+    else
+        path.normalize(git_dir + "/" + text)
+
+// The value of `key` in `[section]` of a config file's text, lowercased,
+// or "".  Section and key names are compared without case.
+fn config_value(text: Str, section: Str, key: Str) -> Str
+    var current = ""
+    for raw in str.lines(text)
+        let line = str.trim(raw)
+        if str.starts_with(line, "[")
+            let close = str.index(line, "]") ?? str.len(line)
+            current = str.lower(str.trim(str.slice(line, 1, close)))
+        else if current == section
+            let eq = str.index(line, "=") ?? -1
+            if eq > 0 and str.lower(str.trim(str.slice(line, 0, eq))) == key
+                return str.lower(str.trim(str.slice(line, eq + 1, str.len(line))))
+    ""
+
+fn sorted_names(dir: Str) -> [Str]
+    if not fs.is_dir(dir)
+        return []
+    var names = fs.read_dir(dir)
+    list.sort(names)
+    names
+
+// The work tree: none for a bare repository, `core.worktree` when set, the
+// directory a linked worktree's `gitdir` file names, else the parent of `.git`.
+fn work_dir_of(git_dir: Str, config: Str) -> Str
+    if config_value(config, "core", "bare") == "true"
+        return ""
+    let configured = fs.read_or(git_dir + "/config", config)
+    let wt = config_value_raw(configured, "core", "worktree")
+    if wt != ""
+        if path.is_abs(wt)
+            return path.normalize(wt)
+        return path.normalize(git_dir + "/" + wt)
+    let linked = str.trim(fs.read_or(git_dir + "/gitdir", ""))
+    if linked != ""
+        return path.dirname(linked)
+    if path.basename(git_dir) == ".git"
+        return path.dirname(git_dir)
+    ""
+
+// As `config_value`, but the value keeps its case, for a path.
+fn config_value_raw(text: Str, section: Str, key: Str) -> Str
+    var current = ""
+    for raw in str.lines(text)
+        let line = str.trim(raw)
+        if str.starts_with(line, "[")
+            let close = str.index(line, "]") ?? str.len(line)
+            current = str.lower(str.trim(str.slice(line, 1, close)))
+        else if current == section
+            let eq = str.index(line, "=") ?? -1
+            if eq > 0 and str.lower(str.trim(str.slice(line, 0, eq))) == key
+                return str.trim(str.slice(line, eq + 1, str.len(line)))
+    ""
+
+fn object_dirs(r: GitRepo) -> [Str]
+    list.concat([r.common_dir + "/objects"], r.alternates)
+
+fn loose_path(dir: Str, o: GitOid) -> Str
+    let hex = gitobj.oid_hex(o)
+    dir + "/" + str.slice(hex, 0, 2) + "/" + str.slice(hex, 2, str.len(hex))
+
+// A loose object, inflated: its header and payload.
+fn read_loose(dir: Str, o: GitOid) -> ?Bytes
+    match fs.read_bytes(loose_path(dir, o))
+        None      => None
+        Some(raw) =>
+            match inflate.decompress(raw, ZlibWrapped)
+                Ok(b)  => Some(b)
+                Err(_) => Some(bytes.zeros(0))
+
+// A loose object's kind and size, from the first bytes of its stream.
+fn loose_header(dir: Str, o: GitOid) -> Result<?(GitObjKind, Int), GitRepoFault>
+    match fs.read_bytes(loose_path(dir, o))
+        None      => Ok(None)
+        Some(raw) =>
+            let fed = inflate.feed(inflate.inflater(ZlibWrapped), bytes.slice(raw, 0, 64))
+            let head = fed.1
+            let nul = bytes.find_byte(head, 0, 0) ?? -1
+            let words = str.split(bytes.to_str(bytes.slice(head, 0, nul)), " ")
+            let kind = gitobj.kind_of_word(words[0])
+            let size = str.to_int(words[list.len(words) - 1])
+            if nul < 0 or list.len(words) != 2 or kind == None or size == None
+                return Err(GitCorruptObject(gitobj.oid_hex(o), GitBadObjectHeader(0)))
+            Ok(Some((kind ?? GitKindBlob, size ?? 0)))
+
+fn read_packed(r: GitRepo, p: GitPackFile, at: Int, depth: Int) -> Result<GitObject, GitRepoFault>
+    let handle = match fs.mmap_readonly(p.pack_path)
+        Some(h) => h
+        None    =>
+            return Err(GitReadFailed(p.pack_path, IoNotFound))
+    let result = run_pack(r, p, fs.mmap_bytes(handle), at, depth)
+    fs.munmap(handle)
+    result
+
+fn run_pack(r: GitRepo, p: GitPackFile, pack: Bytes, at: Int,
+            depth: Int) -> Result<GitObject, GitRepoFault>
+    drive(r, p, pack, gitpack.read_at(at, gitpack.default_limits(), r.algo), depth)
+
+// Answer each request of the reader from the pack until it finishes.
+fn drive(r: GitRepo, p: GitPackFile, pack: Bytes, step: GitPackStep,
+         depth: Int) -> Result<GitObject, GitRepoFault>
+    match step
+        GitPackDone(kind, payload)  => Ok(GitObject { kind: kind, payload: payload })
+        GitPackNeeds(rd, rdr)       =>
+            let next = answer(p, gitpack.step(rdr, bytes.slice(pack, rd.at, rd.at + rd.len)))!
+            drive(r, p, pack, next, depth)
+        GitPackFollows(rd, rdr)     =>
+            let next = answer(p, gitpack.step(rdr, bytes.slice(pack, rd.at, rd.at + rd.len)))!
+            drive(r, p, pack, next, depth)
+        GitPackWantsBase(base, rdr) =>
+            let b = read_object_deep(r, base, depth + 1)!
+            let next = answer(p, gitpack.supply_base(rdr, b.kind, b.payload))!
+            drive(r, p, pack, next, depth)
+
+fn answer(p: GitPackFile, r: Result<GitPackStep, GitPackFault>) -> Result<GitPackStep, GitRepoFault>
+    match r
+        Ok(next) => Ok(next)
+        Err(e)   => Err(GitCorruptPack(p.pack_path, e))
+
+// `read_object` for a base found outside the pack being read.
+fn read_object_deep(r: GitRepo, o: GitOid, depth: Int) -> Result<GitObject, GitRepoFault>
+    if depth > 60
+        return Err(GitCorruptObject(gitobj.oid_hex(o), GitTruncated(0, 0)))
+    read_inner(r, o, depth)
+
+// A packed object's kind and size without inflating its payload, when the
+// entry is a whole object, and by following the chain when it is a delta.
+fn packed_info(r: GitRepo, p: GitPackFile, at: Int,
+               depth: Int) -> Result<(GitObjKind, Int), GitRepoFault>
+    let handle = match fs.mmap_readonly(p.pack_path)
+        Some(h) => h
+        None    =>
+            return Err(GitReadFailed(p.pack_path, IoNotFound))
+    let result = info_at(r, p, fs.mmap_bytes(handle), at, depth)
+    fs.munmap(handle)
+    result
+
+fn info_at(r: GitRepo, p: GitPackFile, pack: Bytes, at: Int,
+           depth: Int) -> Result<(GitObjKind, Int), GitRepoFault>
+    let h = match gitpack.parse_entry_header(pack, at, r.algo)
+        Ok(h)  => h
+        Err(e) =>
+            return Err(GitCorruptPack(p.pack_path, e))
+    // A delta's result size is the second number in its payload.
+    let sizes = match h.kind
+        GitPackWhole(_) => (0, h.size)
+        _               =>
+            let fed = inflate.feed(inflate.inflater(ZlibWrapped), bytes.slice(pack, h.payload_at, h.payload_at + 64))
+            match gitpack.delta_sizes(fed.1)
+                Some(s) => s
+                None    =>
+                    return Err(GitCorruptPack(p.pack_path, GitPackBadStream(at)))
+    match h.kind
+        GitPackWhole(k)       => Ok((k, h.size))
+        GitPackOfsDelta(back) =>
+            let base = info_at(r, p, pack, at - back, depth + 1)!
+            Ok((base.0, sizes.1))
+        GitPackRefDelta(base) =>
+            let b = info_inner(r, base, depth + 1)!
+            Ok((b.0, sizes.1))
+
+fn collect_loose(r: GitRepo, name: Str, var out: [GitRef])
+    let dir = r.common_dir + "/" + name
+    for entry in sorted_names(dir)
+        let full = name + "/" + entry
+        if fs.is_dir(r.common_dir + "/" + full)
+            collect_loose(r, full, var out)
+        else
+            match gitref.parse_loose_ref(full, fs.read_or(r.common_dir + "/" + full, ""), r.algo)
+                Ok(ref) => list.push(out, ref)
+                Err(_)  => ()
+
+fn is_hex(s: Str) -> Bool
+    for i in 0..str.len(s)
+        let c = str.byte_at_or(s, i, 0)
+        if not (c >= '0' and c <= '9' or c >= 'a' and c <= 'f')
+            return false
+    true
+
+// Every id in the store that begins with this prefix, once each.
+fn candidates(r: GitRepo, prefix: Str) -> [Str]
+    var seen = HashSet.new()
+    var out: [Str] = []
+    let width = 2 * gitobj.oid_width(r.algo)
+    let head = if str.len(prefix) < 2
+        prefix
+    else
+        str.slice(prefix, 0, 2)
+    for d in object_dirs(r)
+        for sub in sorted_names(d)
+            if str.len(sub) == 2 and str.starts_with(sub, head)
+                for name in sorted_names(d + "/" + sub)
+                    let hex = sub + name
+                    if str.len(hex) == width and str.starts_with(hex, prefix) and not seen.contains(hex)
+                        seen.insert(hex)
+                        list.push(out, hex)
+    for p in r.packs
+        for o in gitpack.oids_with_prefix(p.index, p.index_bytes, prefix)
+            let hex = gitobj.oid_hex(o)
+            if not seen.contains(hex)
+                seen.insert(hex)
+                list.push(out, hex)
+    out
+
+fn log_entry(r: GitRepo, o: GitOid) -> Result<GitLogEntry, GitRepoFault>
+    let obj = read_object(r, o)!
+    match gitobj.parse_commit(obj.payload)
+        Ok(c)  => Ok(GitLogEntry { oid: o, commit: c, bytes: obj.payload })
+        Err(e) => Err(GitCorruptObject(gitobj.oid_hex(o), e))
+
+// Look for a repository in `dir`, then in each directory above it.
+fn climb(dir: Str, ceilings: [Str], from: Str) -> Result<Str, GitRepoFault>
+    let dotgit = dir + "/.git"
+    if fs.is_dir(dotgit)
+        return Ok(dotgit)
+    if fs.is_file(dotgit)
+        return follow_gitdir_file(dotgit)
+    if is_git_dir(dir)
+        return Ok(dir)
+    if dir == "/" or list.contains(ceilings, dir)
+        return Err(GitNoRepository(from))
+    climb(path.dirname(dir), ceilings, from)

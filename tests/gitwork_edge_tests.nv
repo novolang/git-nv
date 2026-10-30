@@ -1,0 +1,364 @@
+// gitwork_edge_tests.nv — the working tree in states the main suite leaves out, trees that differ in
+// their shape, and blame through merges and new files.
+//
+// Every expectation is what `git status --porcelain`, `git diff-tree` and `git blame` print for the same
+// repository.
+
+use std.test
+use std.fs
+use std.list
+use std.process
+use std.str
+use gitobj
+use gitrepo
+use gitwork
+
+fn sh(cmd: Str) -> Str [io]
+    let r = process.run("unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_COMMON_DIR; " + cmd + " 2>&1")
+    str.trim(r.0)
+
+fn git_in(dir: Str, args: Str) -> Str [io]
+    sh("cd '" + dir + "' && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_AUTHOR_NAME=A GIT_AUTHOR_EMAIL=a@x.y GIT_COMMITTER_NAME=A GIT_COMMITTER_EMAIL=a@x.y git " + args)
+
+fn dated(dir: Str, n: Int, args: Str) -> Str [io]
+    sh("cd '" + dir + "' && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_AUTHOR_NAME=A GIT_AUTHOR_EMAIL=a@x.y GIT_COMMITTER_NAME=A GIT_COMMITTER_EMAIL=a@x.y GIT_AUTHOR_DATE='" + str.from_int(1700000000 + n * 100) + " +0000' GIT_COMMITTER_DATE='" + str.from_int(1700000000 + n * 100) + " +0000' git " + args)
+
+fn write(dir: Str, file: Str, text: Str) [io]
+    let _ = sh("mkdir -p \"$(dirname '" + dir + "/" + file + "')\" && printf '%s' '" + text + "' > '" + dir + "/" + file + "'")
+
+fn commit_all(dir: Str, n: Int) [io]
+    let _ = dated(dir, n, "add -A")
+    let _ = dated(dir, n, "commit -q -m 'commit " + str.from_int(n) + "'")
+
+fn dummy() -> GitRepo
+    GitRepo { git_dir: "",
+        common_dir: "",
+        work_dir: "",
+        algo: GitSha1,
+        packs: [],
+        alternates: [],
+        is_bare: true }
+
+fn open_repo(dir: Str) -> GitRepo [io, fs]
+    match gitrepo.open(dir + "/.git")
+        Ok(r)  => r
+        Err(e) =>
+            test.case(e.message())
+            test.assert(false)
+            dummy()
+
+fn porcelain(dir: Str) -> Str [io, fs]
+    match gitwork.status(open_repo(dir), gitwork.default_rename_options())
+        Err(e)  => e.message()
+        Ok(got) =>
+            var out: [Str] = []
+            for e in got
+                list.push(out, gitwork.porcelain_line(e))
+            list.sort(out)
+            str.join(out, "\n")
+
+fn want(dir: Str) -> Str [io]
+    let ran = process.run("unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_COMMON_DIR; cd '" + dir + "' && git status --porcelain=v1 --untracked-files=no 2>&1")
+    var ls = str.split(str.trim_end(ran.0), "\n")
+    list.sort(ls)
+    str.join(ls, "\n")
+
+@test
+fn test_files_whose_stat_is_unchanged_are_not_read_and_the_rest_are() [io, fs]
+    let dir = fs.temp_dir()
+    let _ = git_in(dir, "init -q -b main .")
+    write(dir, "plain.txt", "plain\n")
+    write(dir, "run.sh", "#!/bin/sh\n")
+    write(dir, "gone.txt", "gone\n")
+    write(dir, "dirlater.txt", "was a file\n")
+    write(dir, "inplace.txt", "same size!\n")
+    let _ = sh("ln -s plain.txt '" + dir + "/link'")
+    let _ = sh("cd '" + dir + "' && touch -d '2020-01-01 00:00:00' plain.txt run.sh gone.txt dirlater.txt inplace.txt")
+    let _ = git_in(dir, "add -A")
+    let _ = git_in(dir, "update-index --add --cacheinfo 160000," + sh("printf '1%.0s' $(seq 40)") + ",module")
+    let _ = git_in(dir, "commit -q -m one")
+    let _ = sh("mkdir '" + dir + "/module'")
+    test.case("a tree git calls clean, with stat caches that match")
+    test.assert_eq_str(porcelain(dir), "")
+    test.assert_eq_str(porcelain(dir), want(dir))
+    test.case("only the executable bit changed, which the stat cache cannot hide")
+    let _ = sh("chmod +x '" + dir + "/run.sh'")
+    test.assert_eq_str(porcelain(dir), want(dir))
+    test.assert_eq_str(porcelain(dir), " M run.sh")
+    test.case("a deleted file, a file that became a directory, and a missing submodule directory")
+    let _ = sh("rm -r '" + dir + "/module' '" + dir + "/gone.txt' '" + dir + "/dirlater.txt' && mkdir '" + dir + "/dirlater.txt'")
+    test.assert_eq_str(porcelain(dir), want(dir))
+    test.case("a submodule directory that is there but holds no repository")
+    let _ = sh("mkdir '" + dir + "/module'")
+    test.assert_eq_str(porcelain(dir), want(dir))
+    test.case("the same size and the same time but other content, and a link whose target changed")
+    let _ = sh("cd '" + dir + "' && printf 'other size\\n' > inplace.txt && touch -d '2020-01-01 00:00:00' inplace.txt && rm link && ln -s elsewhere link")
+    test.assert_eq_str(porcelain(dir), want(dir))
+    test.case("a bare repository has no work tree to compare")
+    let bare = fs.temp_dir() + "/b.git"
+    let _ = sh("git clone -q --bare '" + dir + "' '" + bare + "'")
+    match gitrepo.open(bare)
+        Ok(r)  =>
+            match gitwork.status(r, gitwork.default_rename_options())
+                Ok(x)  => test.assert_eq(list.len(x), 0)
+                Err(_) => test.assert(false)
+            match gitwork.staged_changes(r, gitwork.default_rename_options())
+                Ok(x)  => test.assert_eq(list.len(x), 0)
+                Err(_) => test.assert(false)
+        Err(_) => test.assert(false)
+
+@test
+fn test_trees_that_change_shape_and_renames_that_are_exact() [io, fs]
+    let dir = fs.temp_dir()
+    let _ = git_in(dir, "init -q -b main .")
+    write(dir, "dir/a.txt", "a\n")
+    write(dir, "dir/sub/b.txt", "b\n")
+    write(dir, "became-dir", "now a file\n")
+    write(dir, "became-file/x.txt", "x\n")
+    write(dir, "one/same.txt", "identical content\nlines\nhere\n")
+    write(dir, "two/other.txt", "identical content\nlines\nhere\n")
+    commit_all(dir, 1)
+    let first = git_in(dir, "rev-parse HEAD")
+    let _ = sh("rm -r '" + dir + "/dir' '" + dir + "/became-file' '" + dir + "/became-dir'")
+    write(dir, "became-dir/y.txt", "y\n")
+    write(dir, "became-file", "replaced a directory\n")
+    let _ = sh("cd '" + dir + "' && git mv one/same.txt moved-same.txt && git mv two/other.txt other.txt")
+    commit_all(dir, 2)
+    let second = git_in(dir, "rev-parse HEAD")
+    let r = open_repo(dir)
+    let a = match gitrepo.peel_to_tree(r, gitobj.oid_of_hex(first, GitSha1) ?? gitobj.null_oid(GitSha1))
+        Ok(t)  => t
+        Err(_) => gitobj.null_oid(GitSha1)
+    let b = match gitrepo.peel_to_tree(r, gitobj.oid_of_hex(second, GitSha1) ?? gitobj.null_oid(GitSha1))
+        Ok(t)  => t
+        Err(_) => gitobj.null_oid(GitSha1)
+    match gitwork.diff_trees(r, a, b, gitwork.default_rename_options())
+        Err(e)  => test.assert_eq_str(e.message(), "")
+        Ok(got) =>
+            var lines: [Str] = []
+            for e in got
+                match e.staged
+                    GitRenamed(sim) => list.push(lines,
+                        "R" + str.pad_left(str.from_int(sim), 3, "0") + "\t" + e.from_path + "\t" + e.path)
+                    _               => list.push(lines, gitwork.change_code(e.staged) + "\t" + e.path)
+            list.sort(lines)
+            var expected = str.split(git_in(dir, "diff-tree -r -M --name-status " + first + " " + second), "\n")
+            list.sort(expected)
+            test.assert_eq_str(str.join(lines, "\n"), str.join(expected, "\n"))
+    test.case("a rename limit of zero looks for exact copies only")
+    let tight = GitRenameOptions { detect: true, similarity_threshold: 50, rename_limit: 0 }
+    match gitwork.diff_trees(r, a, b, tight)
+        Ok(got) =>
+            var renamed = 0
+            for e in got
+                match e.staged
+                    GitRenamed(_) =>
+                        renamed = renamed + 1
+                    _             => ()
+            test.assert_eq(renamed, 2)
+        Err(_)  => test.assert(false)
+
+@test
+fn test_blame_follows_lines_through_merges_new_files_and_directories() [io, fs]
+    let dir = fs.temp_dir()
+    let _ = git_in(dir, "init -q -b main .")
+    write(dir, "f.txt", "l1\nl2\nl3\nl4\n")
+    commit_all(dir, 1)
+    let _ = git_in(dir, "checkout -q -b left")
+    write(dir, "f.txt", "l1\nL2 left\nl3\nl4\n")
+    commit_all(dir, 2)
+    let _ = git_in(dir, "checkout -q main")
+    let _ = git_in(dir, "checkout -q -b right")
+    write(dir, "f.txt", "l1\nl2\nl3\nL4 right\n")
+    write(dir, "right-only.txt", "r1\nr2\n")
+    commit_all(dir, 3)
+    let _ = git_in(dir, "checkout -q main")
+    let _ = git_in(dir, "checkout -q -b both")
+    let _ = git_in(dir, "merge -q left")
+    let _ = dated(dir, 4, "merge -q --no-ff -m merge-lr right")
+    write(dir, "newer.txt", "n1\nn2\n")
+    commit_all(dir, 5)
+    let r = open_repo(dir)
+    let tip = gitobj.oid_of_hex(git_in(dir, "rev-parse HEAD"), GitSha1) ?? gitobj.null_oid(GitSha1)
+    for file in ["f.txt", "right-only.txt", "newer.txt"]
+        test.case(file)
+        let want = sh("cd '" + dir + "' && git blame --line-porcelain -- " + file + " | awk '/^[0-9a-f]{40} /{print $1\" \"$2\" \"$3} /^filename /{print \"f \" $2}'")
+        match gitwork.blame(r, tip, file, 100)
+            Err(e) => test.assert_eq_str(e.message(), "")
+            Ok(b)  =>
+                var out: [Str] = []
+                for l in b.lines
+                    list.push(out,
+                        gitobj.oid_hex(l.commit) + " " + str.from_int(l.original_line) + " " + str.from_int(l.line))
+                    list.push(out, "f " + l.original_path)
+                test.assert_eq_str(str.join(out, "\n"), want)
+    test.case("a directory is no file")
+    match gitwork.blame(r, tip, "nothing-here", 5)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.starts_with(e.message(), "git: no object"))
+    let _ = write(dir, "d/inner.txt", "x\n")
+    commit_all(dir, 6)
+    let tip2 = gitobj.oid_of_hex(git_in(dir, "rev-parse HEAD"), GitSha1) ?? gitobj.null_oid(GitSha1)
+    match gitwork.blame(r, tip2, "d", 5)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.starts_with(e.message(), "git: no object"))
+    test.case("a commit that cannot be read")
+    let bad = sh("cd '" + dir + "' && printf 'tree " + git_in(dir, "rev-parse HEAD^{tree}") + "\\nparent not-an-id\\nauthor A <a@x.y> 1 +0000\\ncommitter A <a@x.y> 1 +0000\\n\\nm\\n' | git hash-object -w --literally -t commit --stdin")
+    match gitwork.blame(r, gitobj.oid_of_hex(bad, GitSha1) ?? gitobj.null_oid(GitSha1), "f.txt", 5)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "is damaged"))
+
+@test
+fn test_trees_that_cannot_be_read_are_reported_by_the_comparisons() [io, fs]
+    let dir = fs.temp_dir()
+    let _ = git_in(dir, "init -q -b main .")
+    write(dir, "f.txt", "x\n")
+    commit_all(dir, 1)
+    let r = open_repo(dir)
+    let bad = gitobj.oid_of_hex(sh("cd '" + dir + "' && printf 'not a tree\\n' | git hash-object -w --literally -t tree --stdin"),
+        GitSha1) ?? gitobj.null_oid(GitSha1)
+    let good = match gitrepo.peel_to_tree(r, gitobj.oid_of_hex(git_in(dir, "rev-parse HEAD"), GitSha1) ?? gitobj.null_oid(GitSha1))
+        Ok(t)  => t
+        Err(_) => gitobj.null_oid(GitSha1)
+    match gitwork.diff_trees(r, bad, good, gitwork.default_rename_options())
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "is damaged"))
+    match gitwork.diff_trees(r, good, bad, gitwork.default_rename_options())
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "is damaged"))
+    test.case("a repository whose HEAD tree is damaged cannot be compared with its index")
+    let broken = sh("cd '" + dir + "' && printf 'tree " + gitobj.oid_hex(bad) + "\\nauthor A <a@x.y> 1 +0000\\ncommitter A <a@x.y> 1 +0000\\n\\nm\\n' | git hash-object -w --literally -t commit --stdin")
+    let _ = fs.write(dir + "/.git/refs/heads/main", broken + "\n")
+    match gitwork.staged_changes(r, gitwork.default_rename_options())
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "is damaged"))
+
+@test
+fn test_a_submodule_is_modified_when_its_head_has_moved() [io, fs]
+    let inner = fs.temp_dir()
+    let _ = git_in(inner, "init -q -b main .")
+    write(inner, "i.txt", "i\n")
+    commit_all(inner, 1)
+    let dir = fs.temp_dir()
+    let _ = git_in(dir, "init -q -b main .")
+    write(dir, "top.txt", "top\n")
+    commit_all(dir, 2)
+    let _ = git_in(dir, "-c protocol.file.allow=always submodule add " + inner + " mod")
+    commit_all(dir, 3)
+    test.case("checked out at the recorded commit")
+    test.assert_eq_str(porcelain(dir), want(dir))
+    test.assert_eq_str(porcelain(dir), "")
+    test.case("moved on by a commit of its own")
+    write(dir + "/mod", "j.txt", "j\n")
+    let _ = git_in(dir + "/mod", "add -A")
+    let _ = git_in(dir + "/mod", "commit -q -m two")
+    test.assert_eq_str(porcelain(dir), want(dir))
+    test.assert_eq_str(porcelain(dir), " M mod")
+    test.case("a submodule with nothing committed in it")
+    let _ = sh("rm -rf '" + dir + "/mod/.git' && cd '" + dir + "/mod' && git init -q .")
+    test.assert_eq_str(porcelain(dir), want(dir))
+
+@test
+fn test_a_merge_that_takes_one_side_whole_passes_every_line_to_it() [io, fs]
+    let dir = fs.temp_dir()
+    let _ = git_in(dir, "init -q -b main .")
+    write(dir, "f.txt", "a\nb\nc\n")
+    commit_all(dir, 1)
+    let _ = git_in(dir, "checkout -q -b side")
+    write(dir, "f.txt", "a\nB side\nc\n")
+    commit_all(dir, 2)
+    let _ = git_in(dir, "checkout -q main")
+    write(dir, "f.txt", "a\nb\nC main\n")
+    commit_all(dir, 3)
+    let _ = dated(dir, 4, "merge -q -s ours --no-ff -m ours side")
+    let r = open_repo(dir)
+    let tip = gitobj.oid_of_hex(git_in(dir, "rev-parse HEAD"), GitSha1) ?? gitobj.null_oid(GitSha1)
+    let expected = sh("cd '" + dir + "' && git blame --line-porcelain -- f.txt | awk '/^[0-9a-f]{40} /{print $1\" \"$2\" \"$3}'")
+    match gitwork.blame(r, tip, "f.txt", 50)
+        Err(e) => test.assert_eq_str(e.message(), "")
+        Ok(b)  =>
+            var out: [Str] = []
+            for l in b.lines
+                list.push(out,
+                    gitobj.oid_hex(l.commit) + " " + str.from_int(l.original_line) + " " + str.from_int(l.line))
+            test.assert_eq_str(str.join(out, "\n"), expected)
+
+@test
+fn test_a_rename_prefers_the_source_with_the_same_name() [io, fs]
+    let dir = fs.temp_dir()
+    let _ = git_in(dir, "init -q -b main .")
+    write(dir, "x/a.txt", "same words\nin both\nfiles\n")
+    write(dir, "y/b.txt", "same words\nin both\nfiles\n")
+    commit_all(dir, 1)
+    let first = git_in(dir, "rev-parse HEAD")
+    let _ = sh("cd '" + dir + "' && git rm -q x/a.txt y/b.txt")
+    write(dir, "z/b.txt", "same words\nin both\nfiles\n")
+    commit_all(dir, 2)
+    let second = git_in(dir, "rev-parse HEAD")
+    let r = open_repo(dir)
+    let a = match gitrepo.peel_to_tree(r, gitobj.oid_of_hex(first, GitSha1) ?? gitobj.null_oid(GitSha1))
+        Ok(t)  => t
+        Err(_) => gitobj.null_oid(GitSha1)
+    let b = match gitrepo.peel_to_tree(r, gitobj.oid_of_hex(second, GitSha1) ?? gitobj.null_oid(GitSha1))
+        Ok(t)  => t
+        Err(_) => gitobj.null_oid(GitSha1)
+    match gitwork.diff_trees(r, a, b, gitwork.default_rename_options())
+        Err(e)  => test.assert_eq_str(e.message(), "")
+        Ok(got) =>
+            var lines: [Str] = []
+            for e in got
+                match e.staged
+                    GitRenamed(sim) => list.push(lines,
+                        "R" + str.pad_left(str.from_int(sim), 3, "0") + " " + e.from_path + " " + e.path)
+                    _               => list.push(lines, gitwork.change_code(e.staged) + " " + e.path)
+            list.sort(lines)
+            let want = sh("cd '" + dir + "' && git diff-tree -r -M --name-status " + first + " " + second + " | tr '\\t' ' '")
+            var expected = str.split(want, "\n")
+            list.sort(expected)
+            test.assert_eq_str(str.join(lines, "\n"), str.join(expected, "\n"))
+
+@test
+fn test_a_submodule_whose_repository_cannot_be_opened_counts_as_unchanged() [io, fs]
+    let dir = fs.temp_dir()
+    let _ = git_in(dir, "init -q -b main .")
+    write(dir, "top.txt", "t\n")
+    let _ = git_in(dir, "add -A")
+    let _ = git_in(dir, "update-index --add --cacheinfo 160000," + sh("printf '1%.0s' $(seq 40)") + ",mod")
+    let _ = git_in(dir, "commit -q -m one")
+    test.case("a .git file that points nowhere")
+    let _ = sh("mkdir '" + dir + "/mod'")
+    let _ = fs.write(dir + "/mod/.git", "gitdir: /nowhere/at/all\n")
+    test.assert_eq_str(porcelain(dir), "")
+    test.case("a repository whose HEAD cannot be read")
+    let _ = sh("rm '" + dir + "/mod/.git' && cd '" + dir + "/mod' && git init -q . && echo garbage > .git/HEAD")
+    test.assert_eq_str(porcelain(dir), "")
+
+@test
+fn test_lines_that_reach_one_ancestor_from_two_branches_are_blamed_together() [io, fs]
+    let dir = fs.temp_dir()
+    let _ = git_in(dir, "init -q -b main .")
+    write(dir, "f.txt", "l1\nl2\nl3\nl4\n")
+    commit_all(dir, 1)
+    let _ = git_in(dir, "checkout -q -b left")
+    write(dir, "f.txt", "l2\nl3\nl4\n")
+    commit_all(dir, 2)
+    let _ = git_in(dir, "checkout -q main")
+    let _ = git_in(dir, "checkout -q -b right")
+    write(dir, "f.txt", "l1\nl3\nl4\n")
+    commit_all(dir, 3)
+    let _ = git_in(dir, "checkout -q left")
+    let _ = git_in(dir, "merge -q --no-ff --no-commit -s ours right")
+    write(dir, "f.txt", "l1\nl2\nl3\nl4\n")
+    let _ = dated(dir, 4, "add -A")
+    let _ = dated(dir, 4, "commit -q -m resurrect")
+    let r = open_repo(dir)
+    let tip = gitobj.oid_of_hex(git_in(dir, "rev-parse HEAD"), GitSha1) ?? gitobj.null_oid(GitSha1)
+    let expected = sh("cd '" + dir + "' && git blame --line-porcelain -- f.txt | awk '/^[0-9a-f]{40} /{print $1\" \"$2\" \"$3}'")
+    match gitwork.blame(r, tip, "f.txt", 50)
+        Err(e) => test.assert_eq_str(e.message(), "")
+        Ok(b)  =>
+            var out: [Str] = []
+            for l in b.lines
+                list.push(out,
+                    gitobj.oid_hex(l.commit) + " " + str.from_int(l.original_line) + " " + str.from_int(l.line))
+            test.assert_eq_str(str.join(out, "\n"), expected)

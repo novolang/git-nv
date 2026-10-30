@@ -60,13 +60,13 @@ fn test_every_fault_reads_as_something_different() [io]
 // The `[fs]` surface, named with the rows it declares.  These are
 // compiled rather than run: the assertion is that each signature is
 // callable at `[fs]` and no wider, which is what the module claims.
-fn find(here: Str) -> Result<Str, GitRepoFault> [fs]
+fn find(here: Str) -> Result<Str, GitRepoFault> [fs, io]
     gitrepo.discover(here)
 
 fn load(git_dir: Str) -> Result<GitRepo, GitRepoFault> [fs]
     gitrepo.open(git_dir)
 
-fn here() -> Result<GitRepo, GitRepoFault> [fs]
+fn here() -> Result<GitRepo, GitRepoFault> [fs, io]
     gitrepo.open_from(".")
 
 fn one_object(r: GitRepo, o: GitOid) -> Result<GitObject, GitRepoFault> [fs]

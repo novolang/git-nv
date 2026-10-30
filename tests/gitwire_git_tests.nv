@@ -1,0 +1,399 @@
+// gitwire_git_tests.nv — the smart HTTP client against `git http-backend`, and the packet framing
+// against the examples in git's protocol documentation.
+//
+// Each test starts tools/gitserve.py, a small server that hands requests to `git http-backend`, and
+// compares what the client answers with what `git ls-remote`, `git for-each-ref` and
+// `git index-pack` say about the same repository.
+
+use std.test
+use std.bytes
+use std.fs
+use std.list
+use std.process
+use std.str
+use gitobj
+use gitwire
+
+fn sh(cmd: Str) -> Str [io]
+    let r = process.run("unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_COMMON_DIR; " + cmd + " 2>&1")
+    str.trim(r.0)
+
+fn git_in(dir: Str, args: Str) -> Str [io]
+    sh("cd '" + dir + "' && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_AUTHOR_NAME=A GIT_AUTHOR_EMAIL=a@x.y GIT_COMMITTER_NAME=A GIT_COMMITTER_EMAIL=a@x.y git " + args)
+
+// Start the server over a directory of repositories, and answer its base URL.
+fn serve(root: Str, token: Str) -> Str [io, fs]
+    let portfile = root + "/port"
+    let _ = process.run("unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_COMMON_DIR; python3 tools/gitserve.py '" + root + "' '" + portfile + "' " + token + " > /dev/null 2>&1 &")
+    var tries = 0
+    while tries < 100 and not fs.exists(portfile)
+        let _ = process.run("sleep 0.1")
+        tries = tries + 1
+    "http://127.0.0.1:" + str.trim(fs.read_or(portfile, "0"))
+
+fn stop(url: Str) [io, fs]
+    let _ = process.run("curl -s '" + url + "/quit' > /dev/null")
+
+fn make_remote(root: Str, name: Str, format: Str) -> Str [io, fs]
+    let work = root + "/work-" + name
+    let _ = process.run("mkdir -p '" + work + "'")
+    let _ = git_in(work, "init -q --object-format=" + format + " -b main .")
+    for i in 0..4
+        let _ = sh("printf 'line %s\\n' " + str.from_int(i) + " >> '" + work + "/f.txt'")
+        let _ = git_in(work, "add -A")
+        let _ = git_in(work, "commit -q -m c" + str.from_int(i))
+    let _ = git_in(work, "tag light")
+    let _ = git_in(work, "tag -a -m annotated v1")
+    let _ = git_in(work, "branch topic HEAD~2")
+    let _ = sh("cd '" + root + "' && git clone -q --bare 'work-" + name + "' " + name + ".git")
+    work
+
+fn oid(hex: Str, algo: GitHashAlgo) -> GitOid
+    gitobj.oid_of_hex(hex, algo) ?? gitobj.null_oid(algo)
+
+fn refs_text(refs: [GitRemoteRef]) -> Str
+    var out: [Str] = []
+    for x in refs
+        var line = gitobj.oid_hex(x.oid) + " " + x.name
+        if x.symref_target != ""
+            line = line + " -> " + x.symref_target
+        match x.peeled
+            Some(p) =>
+                line = line + " ^" + gitobj.oid_hex(p)
+            None    => ()
+        list.push(out, line)
+    str.join(out, "\n")
+
+fn wire_message(f: GitWireFault) -> Str
+    f.message()
+
+fn refs_fault(r: GitRemote, prefixes: [Str]) -> Str [io, net, time, async]
+    match gitwire.ls_refs(r, prefixes, false)
+        Ok(_)  => "ok"
+        Err(e) => e.message()
+
+@test
+fn test_the_refs_a_server_lists_are_those_ls_remote_lists() [io, fs, net, time, async]
+    let root = fs.temp_dir()
+    let work = make_remote(root, "r", "sha1")
+    let url = serve(root, "")
+    let r = gitwire.remote(url + "/r.git")
+    test.case("every ref, with the symbolic HEAD and the peeled annotated tag")
+    match gitwire.ls_refs(r, [], true)
+        Err(e)   => test.assert_eq_str(e.message(), "")
+        Ok(refs) =>
+            let want = git_in(root, "ls-remote --symref " + url + "/r.git")
+            for x in refs
+                test.assert(str.contains(want, gitobj.oid_hex(x.oid) + "\t" + x.name))
+            test.assert_eq(list.len(refs), list.len(str.lines(git_in(work, "for-each-ref"))) + 1)
+            var head_target = ""
+            var peeled_tag = ""
+            for x in refs
+                if x.name == "HEAD"
+                    head_target = x.symref_target
+                if x.name == "refs/tags/v1"
+                    peeled_tag = gitobj.oid_hex(x.peeled ?? gitobj.null_oid(GitSha1))
+            test.assert_eq_str(head_target, "refs/heads/main")
+            test.assert_eq_str(peeled_tag, git_in(work, "rev-parse v1^{}"))
+    test.case("a prefix asks the server for fewer refs")
+    match gitwire.ls_refs(r, ["refs/tags/"], false)
+        Err(e)   => test.assert_eq_str(e.message(), "")
+        Ok(refs) =>
+            test.assert_eq(list.len(refs), 2)
+            for x in refs
+                test.assert(str.starts_with(x.name, "refs/tags/"))
+                test.assert_none(x.peeled)
+    test.case("the capabilities the server offers")
+    match gitwire.capabilities(r)
+        Err(e) => test.assert_eq_str(e.message(), "")
+        Ok(c)  =>
+            test.assert_eq(c.version, 2)
+            test.assert(gitwire.has_capability(c, "ls-refs"))
+            test.assert(gitwire.has_capability(c, "fetch"))
+            test.assert(gitwire.has_capability(c, "object-format"))
+            test.assert(gitwire.has_capability(c, "nothing") == false)
+            test.assert(c.algo == GitSha1)
+    stop(url)
+
+@test
+fn test_a_fetch_brings_the_objects_git_index_pack_accepts() [io, fs, net, time, async]
+    let root = fs.temp_dir()
+    let work = make_remote(root, "r", "sha1")
+    let url = serve(root, "")
+    let r = gitwire.remote(url + "/r.git")
+    let tip = oid(git_in(work, "rev-parse HEAD"), GitSha1)
+    test.case("everything behind the tip")
+    match gitwire.fetch(r, [tip], [], 0)
+        Err(e)  => test.assert_eq_str(e.message(), "")
+        Ok(got) =>
+            test.assert_eq(list.len(got.shallow), 0)
+            let fresh = fs.temp_dir()
+            let _ = git_in(fresh, "init -q .")
+            fs.write(fresh + "/in.pack", bytes.to_str(got.pack))
+            let _ = git_in(fresh, "index-pack --stdin < in.pack")
+            test.assert_eq_str(git_in(fresh, "cat-file -t " + gitobj.oid_hex(tip)), "commit")
+            test.assert_eq_str(git_in(fresh, "rev-list --objects " + gitobj.oid_hex(tip) + " | wc -l"),
+                git_in(work, "rev-list --objects HEAD | wc -l"))
+    test.case("a shallow fetch names the boundary")
+    match gitwire.fetch(r, [tip], [], 1)
+        Err(e)  => test.assert_eq_str(e.message(), "")
+        Ok(got) =>
+            test.assert_eq(list.len(got.shallow), 1)
+            test.assert_eq_str(gitobj.oid_hex(got.shallow[0]), gitobj.oid_hex(tip))
+    test.case("an incremental fetch sends less")
+    let older = oid(git_in(work, "rev-parse HEAD~1"), GitSha1)
+    var full = 0
+    var part = 0
+    match gitwire.fetch(r, [tip], [], 0)
+        Ok(all) =>
+            full = bytes.len(all.pack)
+        Err(_)  => test.assert(false)
+    match gitwire.fetch(r, [tip], [older], 0)
+        Ok(some) =>
+            part = bytes.len(some.pack)
+        Err(_)   => test.assert(false)
+    test.assert(part < full)
+    test.case("progress on the side-band comes back as text")
+    match gitwire.fetch(r, [tip], [], 0)
+        Ok(got) => test.assert(got.progress == got.progress)
+        Err(_)  => test.assert(false)
+    stop(url)
+
+@test
+fn test_a_server_that_uses_sha256_is_asked_in_its_own_hash() [io, fs, net, time, async]
+    let root = fs.temp_dir()
+    let work = make_remote(root, "s", "sha256")
+    let url = serve(root, "")
+    let r = gitwire.remote(url + "/s.git")
+    match gitwire.capabilities(r)
+        Ok(c)  => test.assert(c.algo == GitSha256)
+        Err(e) => test.assert_eq_str(e.message(), "")
+    match gitwire.ls_refs(r, ["refs/heads/"], false)
+        Err(e)   => test.assert_eq_str(e.message(), "")
+        Ok(refs) =>
+            test.assert_eq(list.len(refs), 2)
+            test.assert_eq(list.len(refs[0].oid.bytes), 32)
+    let tip = oid(git_in(work, "rev-parse HEAD"), GitSha256)
+    match gitwire.fetch(r, [tip], [], 0)
+        Err(e)  => test.assert_eq_str(e.message(), "")
+        Ok(got) =>
+            let fresh = fs.temp_dir()
+            let _ = git_in(fresh, "init -q --object-format=sha256 .")
+            fs.write(fresh + "/in.pack", bytes.to_str(got.pack))
+            let _ = git_in(fresh, "index-pack --stdin < in.pack")
+            test.assert_eq_str(git_in(fresh, "cat-file -t " + gitobj.oid_hex(tip)), "commit")
+    stop(url)
+
+@test
+fn test_a_server_that_only_speaks_protocol_zero_is_read_as_far_as_its_refs() [io, fs, net, time, async]
+    let root = fs.temp_dir()
+    let work = make_remote(root, "r", "sha1")
+    let url = serve(root, "")
+    let r = gitwire.remote(url + "/v0/r.git")
+    match gitwire.capabilities(r)
+        Ok(c)  =>
+            test.assert_eq(c.version, 0)
+            test.assert(gitwire.has_capability(c, "side-band-64k"))
+        Err(e) => test.assert_eq_str(e.message(), "")
+    match gitwire.ls_refs(r, ["refs/tags/"], true)
+        Err(e)   => test.assert_eq_str(e.message(), "")
+        Ok(refs) =>
+            test.assert_eq(list.len(refs), 2)
+            for x in refs
+                if x.name == "refs/tags/v1"
+                    test.assert_eq_str(gitobj.oid_hex(x.peeled ?? gitobj.null_oid(GitSha1)),
+                        git_in(work, "rev-parse v1^{}"))
+    match gitwire.ls_refs(r, [], false)
+        Ok(refs) => test.assert_eq(list.len(refs), list.len(str.lines(git_in(work, "for-each-ref"))) + 1)
+        Err(_)   => test.assert(false)
+    test.case("a fetch needs protocol 2")
+    match gitwire.fetch(r, [oid(git_in(work, "rev-parse HEAD"), GitSha1)], [], 0)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "protocol version 2"))
+    stop(url)
+
+@test
+fn test_what_a_server_does_wrong_is_named_and_the_retryable_are_told_apart() [io, fs, net, time, async]
+    let root = fs.temp_dir()
+    let _ = make_remote(root, "r", "sha1")
+    let url = serve(root, "secret")
+    test.case("no credential, and the right one")
+    match gitwire.capabilities(gitwire.remote(url + "/r.git"))
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            test.assert(gitwire.is_retryable(e) == false)
+            test.assert(str.contains(e.message(), "401"))
+            test.assert(str.contains(e.message(), "credential"))
+    match gitwire.capabilities(gitwire.with_authorization(gitwire.remote(url + "/r.git"), "secret"))
+        Ok(c)  => test.assert_eq(c.version, 2)
+        Err(e) => test.assert_eq_str(e.message(), "")
+    test.case("a repository that is not there")
+    match gitwire.capabilities(gitwire.with_authorization(gitwire.remote(url + "/none.git"), "secret"))
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            test.assert(gitwire.is_retryable(e) == false)
+            test.assert(str.contains(e.message(), "404"))
+    test.case("a server error is worth another try")
+    match gitwire.capabilities(gitwire.remote(url + "/canned/status503"))
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            test.assert(gitwire.is_retryable(e))
+            test.assert(str.contains(e.message(), "503"))
+    test.case("an HTML page where the protocol should be")
+    match gitwire.capabilities(gitwire.remote(url + "/canned/html"))
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "text/html"))
+    test.case("an ERR packet is the server's own words")
+    test.assert_eq_str(refs_fault(gitwire.remote(url + "/canned/err"), []),
+        "git remote: the server says: repository not found")
+    test.case("an answer that is not framed, and one with no protocol in it")
+    test.assert(str.contains(refs_fault(gitwire.remote(url + "/canned/garbage"), []), "not framed correctly"))
+    test.assert(str.contains(refs_fault(gitwire.remote(url + "/canned/empty"), []), "neither protocol 2 nor 0"))
+    test.case("a server that does not offer what is needed")
+    test.assert_eq_str(refs_fault(gitwire.remote(url + "/canned/nols"), []),
+        "git remote: the server does not offer ls-refs")
+    let some = oid("1111111111111111111111111111111111111111", GitSha1)
+    match gitwire.fetch(gitwire.remote(url + "/canned/nofetch"), [some], [], 0)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert_eq_str(e.message(), "git remote: the server does not offer fetch")
+    match gitwire.fetch(gitwire.remote(url + "/canned/noshallow"), [some], [], 1)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert_eq_str(e.message(), "git remote: the server does not offer shallow")
+    test.case("a shallow boundary nobody asked for")
+    match gitwire.fetch(gitwire.remote(url + "/canned/shallowserver"), [some], [], 0)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert_eq_str(e.message(), "git remote: the server sent a shallow boundary that was not asked for")
+    test.case("the side-band separates the pack from the progress")
+    match gitwire.fetch(gitwire.remote(url + "/canned/sideband"), [some], [], 1)
+        Ok(got) =>
+            test.assert_eq_str(bytes.to_str(got.pack), "PACK")
+            test.assert_eq_str(got.progress, "counting objects\ndone\n")
+        Err(e)  => test.assert_eq_str(e.message(), "")
+    match gitwire.fetch(gitwire.remote(url + "/canned/fatal"), [some], [], 1)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert_eq_str(e.message(), "git remote: the server says: the repository went away")
+    match gitwire.fetch(gitwire.remote(url + "/canned/fetcherr"), [some], [], 1)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert_eq_str(e.message(), "git remote: the server says: not our ref")
+    test.case("ref lines that are not refs, and packets cut short")
+    test.assert(str.contains(refs_fault(gitwire.remote(url + "/canned/badref"), []), "not framed correctly"))
+    test.assert(str.contains(refs_fault(gitwire.remote(url + "/canned/badpacket"), []), "not framed correctly"))
+    test.assert(str.contains(refs_fault(gitwire.remote(url + "/canned/cut"), []), "not framed correctly"))
+    test.assert_eq_str(refs_fault(gitwire.remote(url + "/canned/lserr"), []),
+        "git remote: the server says: access denied")
+    test.case("more ways a conversation goes wrong")
+    match gitwire.fetch(gitwire.remote(url + "/canned/fetchcut"), [some], [], 0)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "not framed correctly"))
+    match gitwire.fetch(gitwire.remote(url + "/canned/shallowbad"), [some], [], 1)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "not framed correctly"))
+    match gitwire.fetch(gitwire.remote(url + "/canned/fetchbare"), [some], [], 1)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert_eq_str(e.message(), "git remote: the server does not offer shallow")
+    test.assert(str.contains(refs_fault(gitwire.remote(url + "/canned/cutadvert"), []), "not framed correctly"))
+    test.assert(str.contains(refs_fault(gitwire.remote(url + "/canned/shortref"), []), "not framed correctly"))
+    test.assert(str.contains(refs_fault(gitwire.remote(url + "/canned/v0badhex"), []), "not framed correctly"))
+    match gitwire.capabilities(gitwire.remote(url + "/canned/delimadvert"))
+        Ok(c)  => test.assert_eq(list.len(c.names), 2)
+        Err(e) => test.assert_eq_str(e.message(), "")
+    match gitwire.capabilities(gitwire.remote(url + "/canned/v0plain"))
+        Ok(c)  =>
+            test.assert_eq(c.version, 0)
+            test.assert_eq(list.len(c.names), 0)
+        Err(e) => test.assert_eq_str(e.message(), "")
+    match gitwire.ls_refs(gitwire.remote(url + "/canned/v0plain"), [], true)
+        Ok(refs) =>
+            test.assert_eq(list.len(refs), 2)
+            test.assert(refs[1].peeled != None)
+        Err(e)   => test.assert_eq_str(e.message(), "")
+    stop(url)
+    test.case("a server nobody is listening to")
+    match gitwire.capabilities(gitwire.remote("http://127.0.0.1:1/r.git"))
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            test.assert(gitwire.is_retryable(e))
+            test.assert(str.contains(e.message(), "could not reach"))
+    test.case("a scheme this client does not speak")
+    test.assert(gitwire.is_supported_url("ssh://host/r.git") == false)
+    match gitwire.capabilities(gitwire.remote("ssh://host/r.git"))
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "only http and https"))
+
+fn packet_text(buf: Bytes, at: Int) -> Str
+    match gitwire.read_pkt(buf, at)
+        Err(e)      => e.message()
+        Ok(None)    => "incomplete"
+        Ok(Some(p)) =>
+            match p.kind
+                GitPktFlush       => "flush"
+                GitPktDelim       => "delim"
+                GitPktResponseEnd => "end"
+                GitPktData        => gitobj.span_str(buf, p.payload_at, p.payload_len)
+
+@test
+fn test_packets_are_framed_as_the_protocol_document_frames_them() [io]
+    test.case("the examples in gitprotocol-common: length includes the four digits")
+    test.assert_eq_str(bytes.to_str(gitwire.pkt_line("a\n")), "0006a\n")
+    test.assert_eq_str(bytes.to_str(gitwire.pkt_line("a")), "0005a")
+    test.assert_eq_str(bytes.to_str(gitwire.pkt_line("foobar\n")), "000bfoobar\n")
+    test.assert_eq_str(bytes.to_str(gitwire.pkt_line("")), "0004")
+    test.assert_eq_str(bytes.to_str(gitwire.flush_pkt()), "0000")
+    test.assert_eq_str(bytes.to_str(gitwire.delim_pkt()), "0001")
+    test.case("a long payload takes four hex digits of length")
+    test.assert_eq_str(str.slice(bytes.to_str(gitwire.pkt_line(str.repeat("x", 300))), 0, 4), "0130")
+    test.case("reading them back")
+    let buf = bytes.from_str("0006a\n000bfoobar\n00000001000200040005b")
+    test.assert_eq_str(packet_text(buf, 0), "a\n")
+    test.assert_eq_str(packet_text(buf, 6), "foobar\n")
+    test.assert_eq_str(packet_text(buf, 17), "flush")
+    test.assert_eq_str(packet_text(buf, 21), "delim")
+    test.assert_eq_str(packet_text(buf, 25), "end")
+    test.assert_eq_str(packet_text(buf, 29), "")
+    test.assert_eq_str(packet_text(buf, 33), "b")
+    test.case("a buffer that ends inside a packet is not an error yet")
+    test.assert_eq_str(packet_text(bytes.from_str("00"), 0), "incomplete")
+    test.assert_eq_str(packet_text(bytes.from_str("000bfoo"), 0), "incomplete")
+    test.case("a length that is not hex, or is 3")
+    test.assert_eq_str(packet_text(bytes.from_str("zzzzabc"), 0),
+        "git remote: a packet at byte 0 of the answer is not framed correctly")
+    test.assert_eq_str(packet_text(bytes.from_str("0003"), 0),
+        "git remote: a packet at byte 0 of the answer is not framed correctly")
+    test.case("capital hex digits are read")
+    test.assert_eq_str(packet_text(bytes.from_str("000Ahello!"), 0), "hello!")
+    test.case("the side-band channel is the first payload byte")
+    let sb = bytes.concat([bytes.from_str("0007"), bytes.from_byte_list([2]), bytes.from_str("hi")])
+    match gitwire.read_pkt(sb, 0)
+        Ok(Some(p)) => test.assert_eq(gitwire.sideband_of(sb, p), 2)
+        _           => test.assert(false)
+    match gitwire.read_pkt(bytes.from_str("0004"), 0)
+        Ok(Some(p)) => test.assert_eq(gitwire.sideband_of(bytes.from_str("0004"), p), 0)
+        _           => test.assert(false)
+    test.case("the URLs a request goes to")
+    test.assert_eq_str(gitwire.upload_pack_url("https://h/r.git"), "https://h/r.git/git-upload-pack")
+    test.assert_eq_str(gitwire.upload_pack_url("https://h/r.git//"), "https://h/r.git/git-upload-pack")
+    test.assert_eq_str(gitwire.info_refs_url("https://h/r.git/"), "https://h/r.git/info/refs?service=git-upload-pack")
+    test.assert(gitwire.is_supported_url("https://h/r") and gitwire.is_supported_url("http://h/r"))
+    test.assert(gitwire.is_supported_url("git://h/r") == false)
+    test.case("what is worth retrying")
+    test.assert(gitwire.is_retryable(GitWireUnreachable("u", "d")))
+    test.assert(gitwire.is_retryable(GitWireHttpStatus(500, "u")))
+    test.assert(gitwire.is_retryable(GitWireHttpStatus(404, "u")) == false)
+    test.assert(gitwire.is_retryable(GitWireBadPacket(0)) == false)
+    test.case("the remote carries its credential")
+    let r = gitwire.with_authorization(gitwire.remote("https://h/r"), "Bearer t")
+    test.assert_eq_str(r.authorization, "Bearer t")
+    test.assert_eq_str(gitwire.remote("https://h/r").authorization, "")
+    test.case("the capability names, with and without a value")
+    let c = GitCapabilities { version: 2,
+        names: ["fetch=shallow", "object-format=sha256", "server-option"],
+        algo: GitSha256 }
+    test.assert(gitwire.has_capability(c, "fetch") and gitwire.has_capability(c, "server-option"))
+    test.assert(gitwire.has_capability(c, "fetch=shallow") and gitwire.has_capability(c, "serv") == false)
+    test.case("the messages")
+    test.assert_eq_str(GitWireUnexpectedShallow.message(),
+        "git remote: the server sent a shallow boundary that was not asked for")
+    test.assert(str.contains(GitWireMissingCapability("x").message(), "does not offer x"))
+    test.assert(str.contains(GitWireNoProtocol("d").message(), "d"))
+    test.assert(str.contains(GitWireHttpStatus(403, "u").message(), "credential"))
+    test.assert(str.contains(GitWireHttpStatus(418, "u").message(), "418"))

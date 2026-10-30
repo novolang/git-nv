@@ -12,14 +12,10 @@ without running the `git` program. It reads the formats git documents —
 speaks the client half of
 [protocol v2](https://git-scm.com/docs/protocol-v2) over
 [smart HTTP](https://git-scm.com/docs/http-protocol).
-[git-core-nv](https://novo-lang.org/packages/git-core-nv) publishes the format
-half on its own, for a program that wants to read git's bytes without a
-filesystem.
-
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared with
-its full signature, but every body is a `todo()` that panics when called. The
-package is published so its design can be reviewed and depended on before it is
-implemented. Version 0.1.0 will be the first working release.
+The formats themselves, with nothing that opens a file, are
+[git-core-nv](https://novo-lang.org/packages/git-core-nv)'s, and this package
+uses it: `gitobj`, `gitpack`, `gitref`, `gitindex`, `gitignore` and `gitdiff`
+are that package's modules.
 
 ## What it is
 
@@ -87,20 +83,16 @@ fn main() [io, fs]
                 Ok(yes) => println("${yes}")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test` fails on
-purpose: every test reaches a `not implemented` panic.
+Build and test with `novo pkg build` and `novo test`. The tests build
+repositories with the `git` program and need it on the path.
 
 ## What the package contains
 
 | Module | Contents |
 | --- | --- |
-| `gitobj` | Blobs, trees, commits and tags, to and from bytes, and object ids under either hash. Performs no input or output. |
-| `gitpack` | The pack index, the pack entry headers, and delta resolution as a reader that asks its caller for byte ranges. Performs no input or output. |
-| `gitref` | Ref names and the rules they must follow, loose refs, `packed-refs`, and resolving a short name to a full one. Performs no input or output. |
-| `gitindex` | The index file, its `stat` cache, its merge stages and its extensions. Performs no input or output. |
 | `gitrepo` | Finding a repository, the object store over loose objects, packs and alternates, reading and writing refs, `HEAD`, and a paginated history walk. Reads and writes files. |
-| `gitwork` | Status, the `.gitignore` grammar, the diff between two trees, rename detection and blame. Part reads files, part does not. |
-| `gitwire` | Protocol v2's `ls-refs` and `fetch` over HTTPS, and the `pkt-line` framing under them. Part talks to a server, part does not. |
+| `gitwork` | Status, untracked paths, the diff between two trees, rename detection and blame. Reads files. |
+| `gitwire` | Protocol v2's `ls-refs` and `fetch` over HTTP and HTTPS, and the `pkt-line` framing under them. Part talks to a server, part does not. |
 
 ## How to choose an entry point
 
@@ -161,8 +153,8 @@ A program replacing calls to the `git` program has these equivalents.
 8. **A delta declares its output size before anything is allocated.** Set
    `max_object_bytes` on `GitPackLimits` for any pack from a stranger. The chain
    depth is bounded at 50 by default, and a cycle is a fault rather than a hang.
-9. **A loose ref beats a packed one, and an empty loose file is a deletion.**
-   Git writes an empty loose file as a tombstone over a packed ref.
+9. **A loose ref beats a packed one.** After `git pack-refs` and a later
+   update, a repository holds both with different values.
    `gitref.merge_sources` is the rule, and `gitrepo.refs` applies it.
    gitrepository-layout, "packed-refs".
 10. **A ref name is a file path, and a fetch creates refs from names a stranger
@@ -182,47 +174,44 @@ A program replacing calls to the `git` program has these equivalents.
     conflict. `gitindex.conflicts` is the query. gitformat-index, "Index entry".
 15. **A file written in the index's own second must be hashed anyway.** Its
     mtime cannot distinguish "unchanged" from "changed within the second".
-    `gitindex.is_racy` is that test. Skipping it reports a modified file as
-    clean, once, unreproducibly.
-16. **`needs_rehash` takes the two configuration flags as arguments.** `ctime`
-    is compared only under `core.trustCtime`, and `dev`, `ino`, `uid` and `gid`
-    only under `core.checkStat = default`. A checkout on a network filesystem
-    has all four wrong.
-17. **A status entry carries two changes, not one.** `staged` compares `HEAD`
+    `gitwork.status` hashes such a file. The standard library reports a file's
+    size, mode and modification time and no more, so `status` compares those and
+    reads the file whenever they differ or the index is no older than the file.
+16. **A status entry carries two changes, not one.** `staged` compares `HEAD`
     against the index and `unstaged` compares the index against the working
     tree. A path staged as modified and then modified again is both.
-18. **Untracked files are a separate call.** `gitwork.status` does not walk the
+17. **Untracked files are a separate call.** `gitwork.status` does not walk the
     working tree. `gitwork.untracked` does, with a bound, because a repository
     with an unignored build directory has half a million untracked paths.
-19. **A `.gitignore` pattern with no slash matches at any depth, and one with a
+18. **A `.gitignore` pattern with no slash matches at any depth, and one with a
     slash is anchored.** `build/` and `*/build` therefore mean different things.
     gitignore, "Pattern format".
-20. **The last matching rule in the deepest file wins, and a directory exclusion
+19. **The last matching rule in the deepest file wins, and a directory exclusion
     prunes the walk.** `build/` plus `!build/keep.txt` keeps nothing, because
     git never descends into an excluded directory.
-    `gitwork.gitignore_reason` names the rule and the line that decided.
-21. **Rename detection is quadratic and gives up.** `GitRenameOptions` carries
+    `gitignore.gitignore_reason` names the rule and the line that decided.
+20. **Rename detection is quadratic and gives up.** `GitRenameOptions` carries
     the similarity threshold, 50 per cent by default, and `rename_limit`, 1000
     by default. Above the limit the detector stops rather than take minutes.
-22. **`gitwork.blame` takes a budget in commits.** `GitBlame.exhausted` says
+21. **`gitwork.blame` takes a budget in commits.** `GitBlame.exhausted` says
     whether it ran out, and `commits_walked` says how far it got, so a caller
     raises the budget by a number rather than a guess.
-23. **A `pkt-line`'s four hex digits are the total length including
+22. **A `pkt-line`'s four hex digits are the total length including
     themselves.** `0006a\n` is a six-byte packet carrying two bytes. Writing the
     payload length instead produces a stream a server reads one packet of and
     then disconnects from, with no error. gitformat-pack, "pkt-line format".
-24. **In a side-band response the first payload byte is the channel.** 1 is pack
+23. **In a side-band response the first payload byte is the channel.** 1 is pack
     data, 2 is progress, 3 is a fatal error. `gitwire.sideband_of` reads it.
     Feeding channel 2 into a pack reader reports a corrupt pack for a server
     that was reporting its progress.
-25. **`gitwire.fetch` answers pack bytes, not a repository.** Writing them is
+24. **`gitwire.fetch` answers pack bytes, not a repository.** Writing them is
     `gitrepo.write_object`. `GitFetched.shallow` carries the boundary commits of
     a shallow history, and a caller that ignored them writes a repository whose
     `log` walks off the end.
-26. **A credential is a header value you built.** `gitwire.with_authorization`
+25. **A credential is a header value you built.** `gitwire.with_authorization`
     takes the whole `Authorization` header. This package reads no credential
     helper, no `.netrc` and no environment variable.
-27. **`gitwire.is_retryable` decides whether to try again.** Unreachable and a
+26. **`gitwire.is_retryable` decides whether to try again.** Unreachable and a
     5xx status, yes. A 401, a 403, a 404 and every protocol fault, no.
 
 ## What is not included
@@ -242,6 +231,10 @@ A program replacing calls to the `git` program has these equivalents.
 - **The v0 protocol's full capability set.** `multi_ack_detailed`, `shallow`
   beyond depth 1 and `filter` for partial clones are absent. v0 is parsed only
   far enough to read a ref advertisement from a server that does not offer v2.
+- **Content filters.** A working-tree file is hashed as it is. `core.autocrlf`,
+  `.gitattributes` and `clean` filters are not applied.
+- **A global ignore file.** `status` and `untracked` read `.gitignore` files
+  and `.git/info/exclude`. `core.excludesFile` is not read.
 - **SHA-1DC.** Git uses a collision-detecting SHA-1 that refuses the known
   crafted collisions. This package uses plain SHA-1. For every object anyone has
   committed the two agree.
@@ -252,16 +245,16 @@ A program replacing calls to the `git` program has these equivalents.
 
 - [git-core-nv](https://novo-lang.org/packages/git-core-nv) is the format on its
   own: the object model, the packfile reader, the reference grammar, the index,
-  the ignore grammar and the blob diff, with nothing that opens a file. A
-  registry verifying a tag's commit, a build cache keyed by a tree id or a
-  signer reading a commit's bytes takes that package and not this one. Every
-  type and function name is the same in both.
+  the ignore grammar and the blob diff, with nothing that opens a file. This
+  package depends on it. A registry verifying a tag's commit, a build cache keyed
+  by a tree id or a signer reading a commit's bytes takes that package and not
+  this one.
 - [crypto-nv](https://novo-lang.org/packages/crypto-nv) supplies SHA-1 and
   SHA-256. An object's id is a hash, so this dependency is not optional.
 - [flate-nv](https://novo-lang.org/packages/flate-nv) supplies zlib. Every loose
   object is a zlib stream, and so is every packed object's payload.
 - [diff-nv](https://novo-lang.org/packages/diff-nv) supplies the diff itself.
-  `gitwork.diff_blobs` tokenises two blobs and hands them to `diffscript.diff`,
+  `gitdiff.diff_blobs` tokenises two blobs and hands them to `diffscript.diff`,
   so the hunks a caller renders are diff-nv's.
 - `std.fs` and `std.process` in the standard library are the alternatives: read
   the files yourself, or run the `git` program and parse its output. Neither
@@ -273,67 +266,27 @@ A program replacing calls to the `git` program has these equivalents.
 
 ```bash
 novo test tests                          # every suite
-novo test tests/gitobj_tests.nv          # the ids, and the tree order
-novo test tests/gitpack_tests.nv         # the pack numbers, and the offset delta
-novo test tests/gitref_tests.nv          # the ref-name rules
-novo test tests/gitindex_tests.nv        # the stat cache, and the racy second
-novo test tests/gitwork_tests.nv         # status, and the ignore grammar
-novo test tests/gitwire_tests.nv         # the pkt-line framing and the side-band
-novo test tests/gitrepo_tests.nv         # the fault messages and the signatures
+bash tests/coverage.sh                   # the line coverage over src/
 ```
 
-| Suite | Tests |
+Every answer is compared with the `git` program on the machine that runs the
+tests. Each test builds a repository in a directory of its own, runs git on it,
+and checks that this package reads the same objects, refs, index, history,
+status, tree differences and blame, and that what it writes is accepted by
+`git fsck` and `git cat-file`. The smart HTTP client is run against
+`git http-backend`, served by `tools/gitserve.py`, and what it fetches is
+accepted by `git index-pack`.
+
+| Suite | What git is asked |
 | --- | --- |
-| `gitobj_tests.nv` | 17 |
-| `gitref_tests.nv` | 16 |
-| `gitwork_tests.nv` | 15 |
-| `gitindex_tests.nv` | 14 |
-| `gitwire_tests.nv` | 12 |
-| `gitpack_tests.nv` | 10 |
-| `gitrepo_tests.nv` | 6 |
+| `gitrepo_git_tests.nv` | `cat-file`, `for-each-ref`, `rev-parse`, `ls-files`, `log` and `ls-tree` over repositories with loose objects, packs, merges and SHA-256. |
+| `gitrepo_layout_tests.nv` | `rev-parse --absolute-git-dir` for a checkout, a bare repository, a linked worktree and a `.git` file, and the damaged stores that `tools/mkdamage.py` writes. |
+| `gitwork_git_tests.nv`, `gitwork_edge_tests.nv` | `status --porcelain`, `diff --cached --name-status`, `ls-files --others`, `diff-tree -M` and `blame --line-porcelain`. |
+| `gitwire_git_tests.nv` | `ls-remote`, `for-each-ref` and `index-pack`, and the fixed answers of `tools/gitserve.py` for the faults a real server does not produce. |
 
-`novo test` fails on purpose today. Every assertion reaches a `not implemented:
-git-nv.<module>.<fn>` panic, because every body is a `todo()`. The tests are the
-specification the implementation will have to satisfy.
-
-The reference data is git's own. The empty-blob and empty-tree ids are the
-constants in git's `hash.c`. The pack numbers are
-`Documentation/technical/pack-format.txt` and `packfile.c`. The ref names are
-the accepted and refused cases of git's `t/t1402-check-ref-format.sh`. The index
-facts are `Documentation/technical/index-format.txt` and `read-cache.c`. The
-ignore pattern pairs are the shapes in git's `t/t0008-ignores.sh`. The
-`pkt-line` and side-band cases are `Documentation/technical/protocol-common.txt`
-and `protocol-v2.txt`.
-
-`gitrepo_tests.nv` asserts the fault messages and the signatures only. Every
-function in that module reads or writes a file, and a suite that built a
-repository on disk would be testing the filesystem as much as the package. The
-four pure modules carry the format coverage.
-
-libgit2 is the reference implementation the fixtures are checked against.
-gitoxide and dulwich are the two ports read for what a subset can honestly leave
-out.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| `gitobj`'s eight types, and `impl Error for GitObjFault` | declared |
-| `gitobj`'s 23 functions, from `oid_of` to `mode_is_tree` | no |
-| `gitpack`'s eight types, and `impl Error for GitPackFault` | declared |
-| `gitpack`'s 16 functions, from `default_limits` to `depth_of` | no |
-| `gitref`'s four types, and `impl Error for GitRefNameFault` | declared |
-| `gitref`'s 15 functions, from `check_ref_format` to `head_name` | no |
-| `gitindex`'s six types, and `impl Error for GitIndexFault` | declared |
-| `gitindex`'s 13 functions, from `parse` to `path_of` | no |
-| `gitrepo`'s eight types, and `impl Error for GitRepoFault` | declared |
-| `gitrepo`'s 17 functions, from `discover` to `entry_at_path` | no |
-| `gitwork`'s eight types, from `GitStatusEntry` to `GitBlameLine` | declared |
-| `gitwork`'s 15 functions, from `default_rename_options` to `porcelain_line` | no |
-| `gitwire`'s seven types, and `impl Error for GitWireFault` | declared |
-| `gitwire`'s 15 functions, from `remote` to `is_retryable` | no |
-
-114 public functions and six `Error` implementations, every body a `todo()`.
+The `gitrepo_tests.nv`, `gitwork_tests.nv` and `gitwire_tests.nv` suites assert
+the fault messages, the porcelain codes and the packet framing, and the
+framing cases are the examples in `Documentation/technical/protocol-common.txt`.
 
 ## Licence
 

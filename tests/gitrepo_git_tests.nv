@@ -1,0 +1,379 @@
+// gitrepo_git_tests.nv — the repository on disk against the git installed on the machine.
+//
+// Each test builds a repository with git, in a directory of its own, and asks git the same question
+// the function answers: `cat-file --batch-all-objects`, `for-each-ref`, `rev-parse`, `ls-files`,
+// `log` and `ls-tree`.
+
+use std.test
+use std.bytes
+use std.fs
+use std.list
+use std.process
+use std.str
+use gitobj
+use gitref
+use gitindex
+use gitrepo
+
+// Run a shell command and answer its output with the trailing newline removed.
+fn sh(cmd: Str) -> Str [io]
+    let r = process.run("unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_COMMON_DIR; " + cmd + " 2>&1")
+    str.trim(r.0)
+
+fn git_in(dir: Str, args: Str) -> Str [io]
+    sh("cd '" + dir + "' && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_AUTHOR_NAME=A GIT_AUTHOR_EMAIL=a@x.y GIT_COMMITTER_NAME=A GIT_COMMITTER_EMAIL=a@x.y git " + args)
+
+fn dated(dir: Str, n: Int, args: Str) -> Str [io]
+    sh("cd '" + dir + "' && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_AUTHOR_NAME=A GIT_AUTHOR_EMAIL=a@x.y GIT_COMMITTER_NAME=A GIT_COMMITTER_EMAIL=a@x.y GIT_AUTHOR_DATE='" + str.from_int(1700000000 + n) + " +0000' GIT_COMMITTER_DATE='" + str.from_int(1700000000 + n) + " +0000' git " + args)
+
+fn commit_file(dir: Str, n: Int, file: Str, text: Str) [io]
+    let _ = sh("mkdir -p \"$(dirname '" + dir + "/" + file + "')\" && printf '%s\\n' '" + text + "' > '" + dir + "/" + file + "'")
+    let _ = dated(dir, n, "add -A")
+    let _ = dated(dir, n, "commit -q -m 'commit " + str.from_int(n) + "'")
+
+// A repository with loose objects, then packed ones, then loose ones again, branches, tags and a merge.
+fn make_repo(format: Str) -> Str [io, fs]
+    let dir = fs.temp_dir()
+    git_in(dir, "init -q --object-format=" + format + " -b main .")
+    for i in 0..6
+        commit_file(dir,
+            i,
+            "big.txt",
+            "version " + str.from_int(i) + "\nline\nline\nline\nline\nline\nline\nline\nline\n")
+        commit_file(dir, i, "src/dir" + str.from_int(i % 2) + "/f.txt", "file " + str.from_int(i))
+    git_in(dir, "branch topic")
+    git_in(dir, "tag light")
+    dated(dir, 7, "tag -a -m annotated v1")
+    git_in(dir, "gc -q")
+    commit_file(dir, 8, "late.txt", "loose after the pack")
+    git_in(dir, "checkout -q topic")
+    commit_file(dir, 9, "topic.txt", "topic")
+    git_in(dir, "checkout -q main")
+    dated(dir, 10, "merge -q --no-ff -m merge topic")
+    dir
+
+fn dummy() -> GitRepo
+    GitRepo { git_dir: "",
+        common_dir: "",
+        work_dir: "",
+        algo: GitSha1,
+        packs: [],
+        alternates: [],
+        is_bare: true }
+
+fn open_repo(dir: Str) -> GitRepo [io, fs]
+    match gitrepo.open(dir + "/.git")
+        Ok(r)  => r
+        Err(e) =>
+            test.case(e.message())
+            test.assert(false)
+            dummy()
+
+fn oid(r: GitRepo, hex: Str) -> GitOid
+    gitobj.oid_of_hex(hex, r.algo) ?? gitobj.null_oid(r.algo)
+
+fn all_objects(dir: Str) -> [Str] [io]
+    str.lines(git_in(dir, "cat-file --batch-all-objects --batch-check='%(objectname) %(objecttype) %(objectsize)'"))
+
+fn kind_name(k: GitObjKind) -> Str
+    gitobj.kind_word(k)
+
+@test
+fn test_every_object_reads_as_cat_file_reads_it() [io, fs]
+    for format in ["sha1", "sha256"]
+        let dir = make_repo(format)
+        let r = open_repo(dir)
+        test.case(format + ": the packs are found")
+        test.assert(list.len(r.packs) > 0)
+        test.assert(r.algo == (if format == "sha256" then GitSha256 else GitSha1))
+        var loose = 0
+        for line in all_objects(dir)
+            let parts = str.split(line, " ")
+            let o = oid(r, parts[0])
+            test.case(format + " " + line)
+            test.assert(gitrepo.has_object(r, o))
+            match gitrepo.read_object(r, o)
+                Err(e)  => test.assert_eq_str(e.message(), "")
+                Ok(obj) =>
+                    test.assert_eq_str(kind_name(obj.kind), parts[1])
+                    test.assert_eq(bytes.len(obj.payload), str.to_int(parts[2]) ?? -1)
+                    test.assert(gitobj.oid_eq(gitobj.oid_of(obj.kind, obj.payload, r.algo), o))
+            match gitrepo.object_info(r, o)
+                Err(e)   => test.assert_eq_str(e.message(), "")
+                Ok(info) =>
+                    test.assert_eq_str(kind_name(info.0), parts[1])
+                    test.assert_eq(info.1, str.to_int(parts[2]) ?? -1)
+        test.case(format + ": an object that is not there")
+        test.assert(gitrepo.has_object(r, gitobj.null_oid(r.algo)) == false)
+        match gitrepo.read_object(r, gitobj.null_oid(r.algo))
+            Ok(_)  => test.assert(false)
+            Err(e) => test.assert(str.starts_with(e.message(), "git: no object 0000"))
+        match gitrepo.object_info(r, gitobj.null_oid(r.algo))
+            Ok(_)  => test.assert(false)
+            Err(e) => test.assert(str.starts_with(e.message(), "git: no object"))
+
+@test
+fn test_refs_resolve_as_for_each_ref_and_rev_parse_resolve_them() [io, fs]
+    let dir = make_repo("sha1")
+    let r = open_repo(dir)
+    test.case("every ref and the id it names")
+    let listed = match gitrepo.refs(r)
+        Ok(x)  => x
+        Err(_) => []
+    var got: [Str] = []
+    for ref in listed
+        match ref.target
+            GitRefDirect(o)   => list.push(got, ref.name + " " + gitobj.oid_hex(o))
+            GitRefSymbolic(_) => ()
+    let want = str.lines(git_in(dir, "for-each-ref --format='%(refname) %(objectname)'"))
+    test.assert_eq_str(str.join(got, "\n"), str.join(want, "\n"))
+
+    test.case("HEAD is among them, and names a branch")
+    var has_head = false
+    for ref in listed
+        if ref.name == "HEAD"
+            has_head = true
+    test.assert(has_head)
+
+    test.case("names resolve through symbolic refs and tags")
+    for name in ["HEAD", "refs/heads/topic", "refs/tags/light", "refs/tags/v1"]
+        match gitrepo.resolve_ref(r, name)
+            Ok(Some(o)) => test.assert_eq_str(gitobj.oid_hex(o), git_in(dir, "rev-parse " + name))
+            _           => test.assert(false)
+    match gitrepo.resolve_ref(r, "refs/heads/nothing")
+        Ok(None) => test.assert(true)
+        _        => test.assert(false)
+
+    test.case("a repository with nothing committed has an unborn HEAD")
+    let fresh = fs.temp_dir()
+    git_in(fresh, "init -q -b main .")
+    let fr = open_repo(fresh)
+    match gitrepo.head(fr)
+        Ok(h)  =>
+            test.assert_eq_str(h.branch, "refs/heads/main")
+            test.assert_none(h.commit)
+            test.assert(h.detached == false)
+        Err(_) => test.assert(false)
+    match gitrepo.resolve_ref(fr, "HEAD")
+        Ok(None) => test.assert(true)
+        _        => test.assert(false)
+
+    test.case("a detached HEAD")
+    let first = git_in(dir, "rev-list --max-parents=0 HEAD")
+    git_in(dir, "checkout -q --detach " + first)
+    match gitrepo.head(open_repo(dir))
+        Ok(h)  =>
+            test.assert(h.detached)
+            test.assert_eq_str(h.branch, "")
+            test.assert_eq_str(gitobj.oid_hex(h.commit ?? gitobj.null_oid(GitSha1)), first)
+        Err(_) => test.assert(false)
+
+@test
+fn test_refs_are_written_as_git_reads_them_and_bad_names_are_refused() [io, fs]
+    let dir = make_repo("sha1")
+    let r = open_repo(dir)
+    let head = gitrepo.resolve_ref(r, "HEAD")
+    let tip = match head
+        Ok(Some(o)) => o
+        _           => gitobj.null_oid(GitSha1)
+    test.case("a new branch, in a directory that is not there yet")
+    test.assert(gitrepo.write_ref(r, "refs/heads/new/deep", tip) == Ok(()))
+    test.assert_eq_str(git_in(dir, "rev-parse refs/heads/new/deep"), gitobj.oid_hex(tip))
+    test.case("an existing ref is replaced")
+    let other = git_in(dir, "rev-list --max-parents=0 HEAD")
+    test.assert(gitrepo.write_ref(r, "refs/heads/new/deep", oid(r, other)) == Ok(()))
+    test.assert_eq_str(git_in(dir, "rev-parse refs/heads/new/deep"), other)
+    test.case("writing through HEAD moves the branch it names")
+    test.assert(gitrepo.write_ref(r, "HEAD", oid(r, other)) == Ok(()))
+    test.assert_eq_str(git_in(dir, "rev-parse refs/heads/main"), other)
+    test.assert_eq_str(git_in(dir, "symbolic-ref HEAD"), "refs/heads/main")
+    test.case("names git refuses, and names outside refs/")
+    for bad in ["refs/heads/../../config", "refs/heads/a b", "config", "refs/heads/x.lock", "", "/etc/passwd"]
+        match gitrepo.write_ref(r, bad, tip)
+            Ok(_)  => test.assert(false)
+            Err(e) => test.assert(str.starts_with(e.message(), "git: "))
+    test.assert(str.contains(git_in(dir, "fsck"), "error") == false)
+
+@test
+fn test_objects_written_are_objects_git_accepts() [io, fs]
+    for format in ["sha1", "sha256"]
+        let dir = make_repo(format)
+        let r = open_repo(dir)
+        test.case(format)
+        match gitrepo.write_object(r, GitKindBlob, bytes.from_str("written by the package\n"))
+            Err(e) => test.assert_eq_str(e.message(), "")
+            Ok(o)  =>
+                test.assert_eq_str(git_in(dir, "cat-file -p " + gitobj.oid_hex(o)), "written by the package")
+                test.assert_eq_str(sh("cd '" + dir + "' && printf 'written by the package\\n' | git hash-object --stdin"),
+                    gitobj.oid_hex(o))
+                test.assert(gitrepo.write_object(r, GitKindBlob, bytes.from_str("written by the package\n")) == Ok(o))
+        test.assert(str.contains(git_in(dir, "fsck --strict 2>&1"), "error") == false)
+
+@test
+fn test_the_index_reads_as_ls_files_lists_it() [io, fs]
+    let dir = make_repo("sha1")
+    git_in(dir, "rm -q --cached late.txt")
+    let r = open_repo(dir)
+    match gitrepo.read_index(r)
+        Err(e)     => test.assert_eq_str(e.message(), "")
+        Ok(loaded) =>
+            var got: [Str] = []
+            for e in loaded.index.entries
+                list.push(got, gitindex.path_of(e, loaded.bytes))
+            test.assert_eq_str(str.join(got, "\n"), git_in(dir, "ls-files"))
+            test.assert(loaded.mtime_seconds > 0)
+    test.case("a repository with no index file has an empty one")
+    let fresh = fs.temp_dir()
+    git_in(fresh, "init -q .")
+    match gitrepo.read_index(open_repo(fresh))
+        Ok(l)  => test.assert_eq(list.len(l.index.entries), 0)
+        Err(_) => test.assert(false)
+    test.case("a damaged index")
+    fs.write(dir + "/.git/index", "DIRC garbage")
+    match gitrepo.read_index(r)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.starts_with(e.message(), "git: index"))
+
+@test
+fn test_abbreviations_resolve_as_rev_parse_resolves_them() [io, fs]
+    let dir = make_repo("sha1")
+    let r = open_repo(dir)
+    let tip = git_in(dir, "rev-parse HEAD")
+    test.case("a prefix that names one object")
+    match gitrepo.resolve_abbrev(r, str.slice(tip, 0, 10))
+        Ok(o)  => test.assert_eq_str(gitobj.oid_hex(o), tip)
+        Err(e) => test.assert_eq_str(e.message(), "")
+    test.case("the shortest unique prefix of every object, from a minimum of 4")
+    for line in all_objects(dir)
+        let hex = str.split(line, " ")[0]
+        match gitrepo.shortest_unique(r, oid(r, hex), 4)
+            Ok(short) => test.assert_eq_str(short, git_in(dir, "rev-parse --short=4 " + hex))
+            Err(e)    => test.assert_eq_str(e.message(), "")
+    test.case("prefixes that are too short, not hex, or match nothing")
+    for bad in ["abc", "zzzzzz", "0000000"]
+        match gitrepo.resolve_abbrev(r, bad)
+            Ok(_)  => test.assert(false)
+            Err(e) => test.assert(str.starts_with(e.message(), "git: no object"))
+    test.case("an id that is not there has no short form")
+    match gitrepo.shortest_unique(r, gitobj.null_oid(GitSha1), 4)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    test.case("a prefix several objects share")
+    var seen: [Str] = []
+    var pair = ""
+    var n = 0
+    while pair == "" and n < 3000
+        let id = match gitrepo.write_object(r, GitKindBlob, bytes.from_str("filler " + str.from_int(n)))
+            Ok(o)  => gitobj.oid_hex(o)
+            Err(_) => ""
+        let head4 = str.slice(id, 0, 4)
+        if list.contains(seen, head4)
+            pair = head4
+        list.push(seen, head4)
+        n = n + 1
+    match gitrepo.resolve_abbrev(r, pair)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert_eq_str(e.message(), "git: 2 objects begin " + pair)
+    test.assert_eq_str(git_in(dir, "rev-parse " + pair + " 2>&1 | head -1"),
+        "error: short object ID " + pair + " is ambiguous")
+
+@test
+fn test_history_walks_in_the_order_git_log_walks_it() [io, fs]
+    let dir = make_repo("sha1")
+    let r = open_repo(dir)
+    let tip = oid(r, git_in(dir, "rev-parse HEAD"))
+    let want = str.lines(git_in(dir, "log --format=%H"))
+    test.case("the whole history in one page")
+    match gitrepo.log(r, [tip], 100, None)
+        Err(e)   => test.assert_eq_str(e.message(), "")
+        Ok(page) =>
+            var got: [Str] = []
+            for c in page.commits
+                list.push(got, gitobj.oid_hex(c.oid))
+            test.assert_eq_str(str.join(got, "\n"), str.join(want, "\n"))
+            test.assert_none(page.next)
+    test.case("pages of three continue where the last stopped")
+    var got2: [Str] = []
+    var cursor: ?GitLogCursor = None
+    var pages = 0
+    while pages < 20
+        match gitrepo.log(r, [tip], 3, cursor)
+            Err(_)   =>
+                pages = 99
+            Ok(page) =>
+                for c in page.commits
+                    list.push(got2, gitobj.oid_hex(c.oid))
+                cursor = page.next
+                pages = pages + 1
+                if page.next == None
+                    pages = 50
+    test.assert_eq_str(str.join(got2, "\n"), str.join(want, "\n"))
+    test.case("two tips, and a limit of zero")
+    let topic = oid(r, git_in(dir, "rev-parse topic"))
+    match gitrepo.log(r, [topic, tip], 100, None)
+        Ok(page) => test.assert_eq_str(gitobj.oid_hex(page.commits[0].oid), git_in(dir, "log -1 --format=%H topic main"))
+        Err(_)   => test.assert(false)
+    match gitrepo.log(r, [tip], 0, None)
+        Ok(page) => test.assert_eq(list.len(page.commits), 0)
+        Err(_)   => test.assert(false)
+    test.case("the commit a page entry carries is parsed from the bytes it carries")
+    match gitrepo.log(r, [tip], 1, None)
+        Ok(page) => test.assert_eq_str(gitobj.span_str(page.commits[0].bytes, page.commits[0].commit.message_at, 5), "merge")
+        Err(_)   => test.assert(false)
+
+@test
+fn test_trees_are_reached_as_rev_parse_and_ls_tree_reach_them() [io, fs]
+    let dir = make_repo("sha1")
+    let r = open_repo(dir)
+    test.case("a commit, a tag, an annotated tag and a tree peel to one tree")
+    for name in ["HEAD", "light", "v1", "topic"]
+        let id = oid(r, git_in(dir, "rev-parse " + name))
+        match gitrepo.peel_to_tree(r, id)
+            Ok(t)  => test.assert_eq_str(gitobj.oid_hex(t), git_in(dir, "rev-parse " + name + "^{tree}"))
+            Err(e) => test.assert_eq_str(e.message(), "")
+    let tree = oid(r, git_in(dir, "rev-parse HEAD^{tree}"))
+    match gitrepo.peel_to_tree(r, tree)
+        Ok(t)  => test.assert(gitobj.oid_eq(t, tree))
+        Err(_) => test.assert(false)
+    test.case("a blob has no tree")
+    match gitrepo.peel_to_tree(r, oid(r, git_in(dir, "rev-parse HEAD:late.txt")))
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    test.case("paths at several depths, and paths that are not there")
+    for p in ["big.txt", "src", "src/dir0", "src/dir1/f.txt", "late.txt"]
+        match gitrepo.entry_at_path(r, tree, p)
+            Ok(Some(e)) => test.assert_eq_str(gitobj.oid_hex(e.oid), git_in(dir, "rev-parse HEAD:" + p))
+            _           => test.assert(false)
+    for p in ["nothing", "src/none", "big.txt/under", "src/dir0/f.txt/more"]
+        match gitrepo.entry_at_path(r, tree, p)
+            Ok(None) => test.assert(true)
+            _        => test.assert(false)
+    test.case("a path through a submodule is not followed")
+    git_in(dir, "update-index --add --cacheinfo 160000," + git_in(dir, "rev-parse HEAD") + ",sub")
+    git_in(dir, "commit -q -m submodule")
+    let t2 = oid(r, git_in(dir, "rev-parse HEAD^{tree}"))
+    match gitrepo.entry_at_path(r, t2, "sub")
+        Ok(Some(e)) => test.assert_eq(e.mode, 0o160000)
+        _           => test.assert(false)
+    match gitrepo.entry_at_path(r, t2, "sub/inside")
+        Ok(None) => test.assert(true)
+        _        => test.assert(false)
+
+@test
+fn test_prefixes_are_widened_until_one_object_remains() [io, fs]
+    let dir = make_repo("sha1")
+    let r = open_repo(dir)
+    var widened = 0
+    for line in all_objects(dir)
+        let hex = str.split(line, " ")[0]
+        match gitrepo.shortest_unique(r, oid(r, hex), 1)
+            Err(e)    => test.assert_eq_str(e.message(), "")
+            Ok(short) =>
+                test.assert(str.starts_with(hex, short))
+                if str.len(short) > 1
+                    widened = widened + 1
+                if str.len(short) >= 4
+                    match gitrepo.resolve_abbrev(r, short)
+                        Ok(o)  => test.assert_eq_str(gitobj.oid_hex(o), hex)
+                        Err(e) => test.assert_eq_str(e.message(), "")
+    test.assert(widened > 0)

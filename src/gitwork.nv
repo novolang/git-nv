@@ -1,8 +1,6 @@
 // gitwork.nv — the four questions a tool actually asks: what changed,
 // what happened, how, and who.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // STATUS IS THREE COMPARISONS AND NOT ONE.  `git status` answers two
 // independent questions per path — HEAD against the index (what is
 // staged) and the index against the working tree (what is not) — and a
@@ -38,15 +36,24 @@
 // budget and answers what it got, because a blame that ran unbounded on
 // a file with ten thousand commits is a tool that appears to hang.
 
+use std.bytes
+use std.fs
+use std.list
+use std.path
+use std.str
+use diffscript
+use diffunit
+use gitdiff
+use gitignore
+use gitindex
+use gitobj
+use gitrepo
+
 // What happened to one path, in both places.
 //
 // `staged` is HEAD against the index; `unstaged` is the index against
 // the working tree.  Both, always, because a path is routinely in two
 // different states at once.
-use gitindex
-use gitobj
-use gitrepo
-
 pub struct GitStatusEntry
     path: Str
     staged: GitChange
@@ -94,7 +101,7 @@ pub struct GitRenameOptions
 //     println("${gitwork.default_rename_options().similarity_threshold}")
 // ```
 pub fn default_rename_options() -> GitRenameOptions []
-    todo("git-nv.gitwork.default_rename_options")
+    GitRenameOptions { detect: true, similarity_threshold: 50, rename_limit: 1000 }
 
 // What is staged and what is not, for the tracked paths.
 //
@@ -105,14 +112,19 @@ pub fn default_rename_options() -> GitRenameOptions []
 // ```novo
 // use gitwork
 //
-// fn state(r: GitRepo) -> Result<[GitStatusEntry], GitRepoFault> [fs]
+// fn state(r: GitRepo) -> Result<[GitStatusEntry], GitRepoFault> [fs, io]
 //     gitwork.status(r, gitwork.default_rename_options())
 //
 // fn main() [io]
 //     println("what changed")
 // ```
-pub fn status(r: GitRepo, ro: GitRenameOptions) -> Result<[GitStatusEntry], GitRepoFault> [fs]
-    todo("git-nv.gitwork.status")
+pub fn status(r: GitRepo, ro: GitRenameOptions) -> Result<[GitStatusEntry], GitRepoFault> [fs, io]
+    if r.is_bare
+        return Ok([])
+    let loaded = gitrepo.read_index(r)!
+    let staged = staged_with(r, loaded, ro)!
+    let unstaged = unstaged_changes(r, loaded)!
+    Ok(merge_entries(staged, unstaged, loaded))
 
 // Just the staged half: HEAD against the index.
 //
@@ -121,7 +133,7 @@ pub fn status(r: GitRepo, ro: GitRenameOptions) -> Result<[GitStatusEntry], GitR
 // ```novo
 // use gitwork
 //
-// fn staged(r: GitRepo) -> Result<[GitStatusEntry], GitRepoFault> [fs]
+// fn staged(r: GitRepo) -> Result<[GitStatusEntry], GitRepoFault> [fs, io]
 //     gitwork.staged_changes(r, gitwork.default_rename_options())
 //
 // fn main() [io]
@@ -129,7 +141,11 @@ pub fn status(r: GitRepo, ro: GitRenameOptions) -> Result<[GitStatusEntry], GitR
 // ```
 pub fn staged_changes(r: GitRepo,
                       ro: GitRenameOptions) -> Result<[GitStatusEntry], GitRepoFault> [fs]
-    todo("git-nv.gitwork.staged_changes")
+    if r.is_bare
+        return Ok([])
+    let loaded = gitrepo.read_index(r)!
+    let staged = staged_with(r, loaded, ro)!
+    Ok(merge_entries(staged, [], loaded))
 
 // Is the working tree clean?
 //
@@ -144,14 +160,15 @@ pub fn staged_changes(r: GitRepo,
 // ```novo
 // use gitwork
 //
-// fn ok(r: GitRepo) -> Result<Bool, GitRepoFault> [fs]
+// fn ok(r: GitRepo) -> Result<Bool, GitRepoFault> [fs, io]
 //     gitwork.is_clean(r)
 //
 // fn main() [io]
 //     println("whether anything is uncommitted")
 // ```
-pub fn is_clean(r: GitRepo) -> Result<Bool, GitRepoFault> [fs]
-    todo("git-nv.gitwork.is_clean")
+pub fn is_clean(r: GitRepo) -> Result<Bool, GitRepoFault> [fs, io]
+    let all = status(r, default_rename_options())!
+    Ok(list.len(all) == 0)
 
 // The paths in the working tree that the index does not know about and
 // the ignore rules do not exclude.
@@ -164,121 +181,37 @@ pub fn is_clean(r: GitRepo) -> Result<Bool, GitRepoFault> [fs]
 // ```novo
 // use gitwork
 //
-// fn new_files(r: GitRepo) -> Result<[Str], GitRepoFault> [fs]
+// fn new_files(r: GitRepo) -> Result<[Str], GitRepoFault> [fs, io]
 //     gitwork.untracked(r, 10000)
 //
 // fn main() [io]
 //     println("what is not in the repository")
 // ```
 pub fn untracked(r: GitRepo, max_entries: Int) -> Result<[Str], GitRepoFault> [fs]
-    todo("git-nv.gitwork.untracked")
-
-// One parsed `.gitignore` file.
-//
-// The rules in order, because the LAST matching one decides and a
-// reader that stopped at the first gets every negation wrong.
-pub struct GitIgnoreFile
-    // The directory this file governs, relative to the work tree root.
-    // A rule's anchoring is relative to this, which is why the two
-    // travel together.
-    directory: Str
-    rules: [GitIgnoreRule]
-
-// One line of a `.gitignore`.
-pub struct GitIgnoreRule
-    pattern: Str
-    // A leading `!`: this rule RE-INCLUDES what an earlier one
-    // excluded.
-    negated: Bool
-    // A trailing `/`: matches directories only.
-    directory_only: Bool
-    // The pattern contains a `/` other than a trailing one, so it is
-    // anchored to `directory` rather than matching at any depth.  The
-    // rule most reimplementations miss, and the reason `build/` and
-    // `*/build` mean different things.
-    anchored: Bool
-
-// Parse one `.gitignore`.
-//
-// `[]` — the file's text is the caller's, so the whole ignore grammar
-// is testable with no filesystem.
-//
-// ```novo
-// use gitwork
-//
-// fn read(text: Str) -> GitIgnoreFile
-//     gitwork.parse_gitignore("", text)
-//
-// fn main() [io]
-//     println("a gitignore, as rules")
-// ```
-pub fn parse_gitignore(directory: Str, text: Str) -> GitIgnoreFile []
-    todo("git-nv.gitwork.parse_gitignore")
-
-// Is this path ignored, given the ignore files from the root down?
-//
-// The stack in root-to-deepest order, and the LAST matching rule in the
-// DEEPEST file wins — which is git's rule and is the opposite of what a
-// first-match search does.  `is_directory` matters because a
-// `directory_only` rule does not match a file of the same name.
-//
-// `[]`, so the whole rule set is testable against git's own
-// `t/t0008-ignores` cases with no working tree in the room.
-//
-// ```novo
-// use gitwork
-//
-// fn skipped(files: [GitIgnoreFile]) -> Bool
-//     gitwork.gitignore_matches(files, "build/out.o", false)
-//
-// fn main() [io]
-//     println("whether git would ignore a path")
-// ```
-pub fn gitignore_matches(files: [GitIgnoreFile], path: Str, is_directory: Bool) -> Bool []
-    todo("git-nv.gitwork.gitignore_matches")
-
-// Which rule decided, and in which file.
-//
-// `git check-ignore -v` as a value.  Published because "why is my file
-// ignored" is a question with a specific answer — a line number in a
-// particular file — and a boolean cannot give it.
-//
-// ```novo
-// use gitwork
-//
-// fn why(files: [GitIgnoreFile]) -> ?GitIgnoreMatch
-//     gitwork.gitignore_reason(files, "build/out.o", false)
-//
-// fn main() [io]
-//     println("which rule ignored a path")
-// ```
-pub fn gitignore_reason(files: [GitIgnoreFile], path: Str, is_directory: Bool) -> ?GitIgnoreMatch []
-    todo("git-nv.gitwork.gitignore_reason")
-
-// The rule that decided a path's fate.
-pub struct GitIgnoreMatch
-    directory: Str
-    rule: GitIgnoreRule
-    // Its position in that file, so a message can name a line.
-    line: Int
-
-// The diff between two blobs, as diff-nv's script.
-//
-// Tokenised by line with git's own whitespace handling.  The hunks a
-// caller renders are `diffscript.hunks`, so a tool that already renders
-// a diff renders this one and nothing new is invented.
-//
-// ```novo
-// use gitwork
-//
-// fn between(a: Bytes, b: Bytes) -> DiffScript
-//     gitwork.diff_blobs(a, b, diffscript.default_options())
-//
-// fn main() [io]
-//     println("the change between two blobs")
-// ```
-pub fn diff_blobs(a: Bytes, b: Bytes, o: DiffOptions) -> DiffScript []
-    todo("git-nv.gitwork.diff_blobs")
+    if r.is_bare
+        return Ok([])
+    let loaded = gitrepo.read_index(r)!
+    var tracked = HashSet.new()
+    var dirs = HashSet.new()
+    for e in loaded.index.entries
+        let p = gitindex.path_of(e, loaded.bytes)
+        tracked.insert(p)
+        var at = 0
+        while at < str.len(p)
+            let slash = str.index_from(p, "/", at) ?? -1
+            if slash < 0
+                at = str.len(p)
+            else
+                dirs.insert(str.slice(p, 0, slash))
+                at = slash + 1
+    var found: [Str] = []
+    var excludes: [gitignore.GitIgnoreFile] = []
+    let info = fs.read_or(r.common_dir + "/info/exclude", "")
+    if info != ""
+        list.push(excludes, gitignore.parse_gitignore("", info))
+    walk_untracked(r, "", excludes, tracked, dirs, max_entries, var found)
+    list.sort(found)
+    Ok(found)
 
 // The changes between two trees.
 //
@@ -289,7 +222,7 @@ pub fn diff_blobs(a: Bytes, b: Bytes, o: DiffOptions) -> DiffScript []
 // ```novo
 // use gitwork
 //
-// fn between(r: GitRepo, a: GitOid, b: GitOid) -> Result<[GitStatusEntry], GitRepoFault> [fs]
+// fn between(r: GitRepo, a: GitOid, b: GitOid) -> Result<[GitStatusEntry], GitRepoFault> [fs, io]
 //     gitwork.diff_trees(r, a, b, gitwork.default_rename_options())
 //
 // fn main() [io]
@@ -297,26 +230,8 @@ pub fn diff_blobs(a: Bytes, b: Bytes, o: DiffOptions) -> DiffScript []
 // ```
 pub fn diff_trees(r: GitRepo, a: GitOid, b: GitOid,
                   ro: GitRenameOptions) -> Result<[GitStatusEntry], GitRepoFault> [fs]
-    todo("git-nv.gitwork.diff_trees")
-
-// How alike two blobs are, as the percentage git computes.
-//
-// The number `GitRenamed` carries and `similarity_threshold` compares
-// against.  Published because rename detection is the part of a diff a
-// person argues with — "that is not the same file" — and a tool that
-// can show the percentage can be argued with productively.
-//
-// ```novo
-// use gitwork
-//
-// fn alike(a: Bytes, b: Bytes) -> Int
-//     gitwork.similarity(a, b)
-//
-// fn main() [io]
-//     println("how alike two blobs are")
-// ```
-pub fn similarity(a: Bytes, b: Bytes) -> Int []
-    todo("git-nv.gitwork.similarity")
+    let raw = diff_raw(r, a, b, "")!
+    Ok(entries_of(r, raw, ro, false)!)
 
 // Which commit last touched each line of a file.
 //
@@ -329,14 +244,14 @@ pub fn similarity(a: Bytes, b: Bytes) -> Int []
 // ```novo
 // use gitwork
 //
-// fn who(r: GitRepo, tip: GitOid) -> Result<GitBlame, GitRepoFault> [fs]
+// fn who(r: GitRepo, tip: GitOid) -> Result<GitBlame, GitRepoFault> [fs, io]
 //     gitwork.blame(r, tip, "src/main.nv", 500)
 //
 // fn main() [io]
 //     println("who last touched each line")
 // ```
 pub fn blame(r: GitRepo, tip: GitOid, path: Str, budget: Int) -> Result<GitBlame, GitRepoFault> [fs]
-    todo("git-nv.gitwork.blame")
+    blame_walk(r, tip, path, budget)
 
 // A blame result.
 pub struct GitBlame
@@ -363,27 +278,6 @@ pub struct GitBlameLine
     // rename.
     original_path: Str
 
-// Which of these paths a `status` would call modified, without hashing
-// the ones it does not have to.
-//
-// The `stat`-cache fast path, exposed: a caller supplying the current
-// `stat` for each path gets back only the ones that have to be read.
-// It is `[]` — the `stat` blocks are the caller's — so a tool can batch
-// its filesystem calls however it likes and still get git's answer.
-//
-// ```novo
-// use gitwork
-//
-// fn suspect(ix: GitIndex, paths: Bytes, now: [GitStat]) -> [Str]
-//     gitwork.paths_to_rehash(ix, paths, now, true, true)
-//
-// fn main() [io]
-//     println("the files that actually have to be read")
-// ```
-pub fn paths_to_rehash(ix: GitIndex, paths: Bytes, current: [GitStat], trust_ctime: Bool,
-                       check_stat: Bool) -> [Str] []
-    todo("git-nv.gitwork.paths_to_rehash")
-
 // A one-letter code for a change, as `git status --porcelain` prints
 // it.
 //
@@ -400,7 +294,13 @@ pub fn paths_to_rehash(ix: GitIndex, paths: Bytes, current: [GitStat], trust_cti
 //     println(gitwork.change_code(GitModified))
 // ```
 pub fn change_code(c: GitChange) -> Str []
-    todo("git-nv.gitwork.change_code")
+    match c
+        GitUnchanged   => " "
+        GitAdded       => "A"
+        GitModified    => "M"
+        GitDeleted     => "D"
+        GitRenamed(_)  => "R"
+        GitTypeChanged => "T"
 
 // The two-letter porcelain line for one entry.
 //
@@ -418,4 +318,538 @@ pub fn change_code(c: GitChange) -> Str []
 //     println("one line of porcelain status")
 // ```
 pub fn porcelain_line(e: GitStatusEntry) -> Str []
-    todo("git-nv.gitwork.porcelain_line")
+    if e.conflicted
+        return "UU " + e.path
+    let head = change_code(e.staged) + change_code(e.unstaged) + " "
+    if e.from_path != ""
+        return head + e.from_path + " -> " + e.path
+    head + e.path
+
+// Helpers.  None of these is public.
+
+struct FlatEntry
+    path: Str
+    mode: Int
+    oid: GitOid
+
+// One path that differs between two trees: what it was, and what it is.
+struct RawChange
+    path: Str
+    before: ?FlatEntry
+    after: ?FlatEntry
+
+fn is_dir_mode(mode: Int) -> Bool
+    (mode & 0o170000) == 0o040000
+
+// Every non-directory entry under a tree, with its full path.
+fn flatten(r: GitRepo, tree: GitOid, prefix: Str) -> Result<[FlatEntry], GitRepoFault>
+    var out: [FlatEntry] = []
+    let obj = gitrepo.read_object(r, tree)!
+    let t = match gitobj.parse_tree(obj.payload, r.algo)
+        Ok(t)  => t
+        Err(e) =>
+            return Err(GitCorruptObject(gitobj.oid_hex(tree), e))
+    for e in t.entries
+        let name = prefix + gitobj.span_str(obj.payload, e.name_at, e.name_len)
+        if is_dir_mode(e.mode)
+            append_flat(var out, flatten(r, e.oid, name + "/")!)
+        else
+            list.push(out, FlatEntry { path: name, mode: e.mode, oid: e.oid })
+    Ok(out)
+
+// The paths that differ between two trees, descending only where the ids differ.
+fn diff_raw(r: GitRepo, a: GitOid, b: GitOid, prefix: Str) -> Result<[RawChange], GitRepoFault>
+    var out: [RawChange] = []
+    if gitobj.oid_eq(a, b)
+        return Ok(out)
+    let left = tree_map(r, a, prefix)!
+    let right = tree_map(r, b, prefix)!
+    var names = HashSet.new()
+    var order: [Str] = []
+    for e in left
+        if not names.contains(e.name)
+            names.insert(e.name)
+            list.push(order, e.name)
+    for e in right
+        if not names.contains(e.name)
+            names.insert(e.name)
+            list.push(order, e.name)
+    list.sort(order)
+    for name in order
+        let full = prefix + name
+        let li = index_named(left, name)
+        let ri = index_named(right, name)
+        let old_dir = li >= 0 and is_dir_mode(left[li].mode)
+        let new_dir = ri >= 0 and is_dir_mode(right[ri].mode)
+        if li >= 0 and not old_dir
+            if ri < 0 or new_dir
+                list.push(out, RawChange { path: full, before: Some(flat_of(full, left[li])), after: None })
+        if ri >= 0 and not new_dir
+            if li < 0 or old_dir
+                list.push(out, RawChange { path: full, before: None, after: Some(flat_of(full, right[ri])) })
+        if li >= 0 and ri >= 0 and not old_dir and not new_dir
+            if left[li].mode != right[ri].mode or not gitobj.oid_eq(left[li].oid, right[ri].oid)
+                list.push(out, RawChange { path: full,
+                    before: Some(flat_of(full, left[li])),
+                    after: Some(flat_of(full, right[ri])) })
+        if old_dir or new_dir
+            let a = if old_dir
+                left[li].oid
+            else
+                empty_tree(r)!
+            let b = if new_dir
+                right[ri].oid
+            else
+                empty_tree(r)!
+            append_all(var out, diff_raw(r, a, b, full + "/")!)
+    Ok(out)
+
+fn index_named(xs: [NamedEntry], name: Str) -> Int
+    for i in 0..list.len(xs)
+        if xs[i].name == name
+            return i
+    -1
+
+fn flat_of(path: Str, e: NamedEntry) -> FlatEntry
+    FlatEntry { path: path, mode: e.mode, oid: e.oid }
+
+fn empty_tree(r: GitRepo) -> Result<GitOid, GitRepoFault>
+    Ok(gitobj.oid_of(GitKindTree, bytes.zeros(0), r.algo))
+
+// A tree's direct entries as (name, mode, id); the empty tree has none.
+fn tree_map(r: GitRepo, tree: GitOid, prefix: Str) -> Result<[NamedEntry], GitRepoFault>
+    var out: [NamedEntry] = []
+    if gitobj.oid_eq(tree, gitobj.oid_of(GitKindTree, bytes.zeros(0), r.algo))
+        return Ok(out)
+    let obj = gitrepo.read_object(r, tree)!
+    let t = match gitobj.parse_tree(obj.payload, r.algo)
+        Ok(t)  => t
+        Err(e) =>
+            return Err(GitCorruptObject(gitobj.oid_hex(tree), e))
+    for e in t.entries
+        list.push(out, NamedEntry { name: gitobj.span_str(obj.payload, e.name_at, e.name_len),
+            mode: e.mode,
+            oid: e.oid })
+    Ok(out)
+
+struct NamedEntry
+    name: Str
+    mode: Int
+    oid: GitOid
+
+fn type_of(mode: Int) -> Int
+    mode & 0o170000
+
+// Pair a deleted and an added path as a rename.  Exact copies first, then by similarity.
+fn pair_renames(r: GitRepo, raw: [RawChange],
+                ro: GitRenameOptions) -> Result<[(Int, Int, Int)], GitRepoFault>
+    var pairs: [(Int, Int, Int)] = []
+    if not ro.detect
+        return Ok(pairs)
+    var deleted: [Side] = []
+    var added: [Side] = []
+    for i in 0..list.len(raw)
+        match (raw[i].before, raw[i].after)
+            (Some(x), None) =>
+                if type_of(x.mode) != 0o160000
+                    list.push(deleted, Side { index: i, entry: copy_flat(x) })
+            (None, Some(y)) =>
+                if type_of(y.mode) != 0o160000
+                    list.push(added, Side { index: i, entry: copy_flat(y) })
+            _               => ()
+    var used_old = HashSet.new()
+    var used_new = HashSet.new()
+    for y in added
+        var pick = -1
+        var pick_name = ""
+        for x in deleted
+            if not used_old.contains(x.index) and gitobj.oid_eq(x.entry.oid, y.entry.oid) and type_of(x.entry.mode) == type_of(y.entry.mode)
+                if pick < 0 or path.basename(x.entry.path) == path.basename(y.entry.path) and pick_name != path.basename(y.entry.path)
+                    pick = x.index
+                    pick_name = path.basename(x.entry.path)
+        if pick >= 0
+            used_old.insert(pick)
+            used_new.insert(y.index)
+            list.push(pairs, (pick, y.index, 100))
+    let rest_old = list.filter(deleted, x => not used_old.contains(x.index))
+    let rest_new = list.filter(added, y => not used_new.contains(y.index))
+    if list.len(rest_old) * list.len(rest_new) > ro.rename_limit * ro.rename_limit
+        return Ok(pairs)
+    var scored: [(Int, Int, Int)] = []
+    for y in rest_new
+        let b = gitrepo.read_object(r, y.entry.oid)!
+        for x in rest_old
+            if type_of(x.entry.mode) == type_of(y.entry.mode)
+                let a = gitrepo.read_object(r, x.entry.oid)!
+                let score = gitdiff.similarity(a.payload, b.payload)
+                if score >= ro.similarity_threshold
+                    list.push(scored, (x.index, y.index, score))
+    list.sort_by(scored, t => (100 - t.2) * 1000000000000 + t.1 * 1000000 + t.0)
+    for t in scored
+        if not used_old.contains(t.0) and not used_new.contains(t.1)
+            used_old.insert(t.0)
+            used_new.insert(t.1)
+            list.push(pairs, t)
+    Ok(pairs)
+
+// A path on one side of a pair, with its place in the list of changes.
+struct Side
+    index: Int
+    entry: FlatEntry
+
+fn change_between(old: FlatEntry, new: FlatEntry) -> GitChange
+    if type_of(old.mode) != type_of(new.mode)
+        return GitTypeChanged
+    GitModified
+
+// Raw changes as status entries, with renames paired.
+fn entries_of(r: GitRepo, raw: [RawChange], ro: GitRenameOptions,
+              _staged_only: Bool) -> Result<[GitStatusEntry], GitRepoFault>
+    let pairs = pair_renames(r, raw, ro)!
+    var skip = HashSet.new()
+    var out: [GitStatusEntry] = []
+    for p in pairs
+        skip.insert(p.0)
+        skip.insert(p.1)
+        let from = raw[p.0].path
+        list.push(out, GitStatusEntry { path: raw[p.1].path, staged: GitRenamed(p.2), unstaged: GitUnchanged,
+                                        conflicted: false, from_path: from })
+    for i in 0..list.len(raw)
+        if not skip.contains(i)
+            let c = raw[i]
+            let change = match (c.before, c.after)
+                (Some(x), Some(y)) => change_between(x, y)
+                (Some(_), None)    => GitDeleted
+                _                  => GitAdded
+            list.push(out, GitStatusEntry { path: c.path,
+                staged: change,
+                unstaged: GitUnchanged,
+                conflicted: false,
+                from_path: "" })
+    list.sort_by(out, e => e.path)
+    Ok(out)
+
+// HEAD against the index.
+fn staged_with(r: GitRepo, loaded: GitLoadedIndex,
+               ro: GitRenameOptions) -> Result<[GitStatusEntry], GitRepoFault>
+    let head = gitrepo.head(r)!
+    var old: [FlatEntry] = []
+    match head.commit
+        Some(c) =>
+            old = flatten(r, gitrepo.peel_to_tree(r, c)!, "")!
+        None    => ()
+    var raw: [RawChange] = []
+    var seen = HashSet.new()
+    var current = HashSet.new()
+    for e in loaded.index.entries
+        if e.stage == 0
+            current.insert(gitindex.path_of(e, loaded.bytes))
+    for e in loaded.index.entries
+        let p = gitindex.path_of(e, loaded.bytes)
+        if e.stage == 0
+            let now = FlatEntry { path: p, mode: e.stat.mode, oid: e.oid }
+            match find_flat(old, p)
+                Some(was) =>
+                    if was.mode != now.mode or not gitobj.oid_eq(was.oid, now.oid)
+                        list.push(raw, RawChange { path: p, before: Some(was), after: Some(now) })
+                None      => list.push(raw, RawChange { path: p, before: None, after: Some(now) })
+        seen.insert(p)
+    var conflicted = HashSet.new()
+    for e in loaded.index.entries
+        if e.stage != 0
+            conflicted.insert(gitindex.path_of(e, loaded.bytes))
+    for was in old
+        if not seen.contains(was.path)
+            list.push(raw, RawChange { path: was.path, before: Some(was), after: None })
+    entries_of(r, raw, ro, true)
+
+fn find_flat(xs: [FlatEntry], p: Str) -> ?FlatEntry
+    var lo = 0
+    var hi = list.len(xs)
+    while lo < hi
+        let mid = (lo + hi) / 2
+        if xs[mid].path == p
+            return Some(xs[mid])
+        if xs[mid].path < p
+            lo = mid + 1
+        else
+            hi = mid
+    None
+
+// The index against the working tree, for the paths the index tracks.
+fn unstaged_changes(r: GitRepo, loaded: GitLoadedIndex) -> Result<[GitStatusEntry], GitRepoFault>
+    var out: [GitStatusEntry] = []
+    for e in loaded.index.entries
+        if e.stage == 0 and not e.assume_valid and not e.skip_worktree
+            let p = gitindex.path_of(e, loaded.bytes)
+            let full = r.work_dir + "/" + p
+            let change = worktree_change(r, e, full, loaded)
+            match change
+                GitUnchanged => ()
+                _            => list.push(out, GitStatusEntry { path: p,
+                    staged: GitUnchanged,
+                    unstaged: change,
+                    conflicted: false,
+                    from_path: "" })
+    Ok(out)
+
+fn worktree_change(r: GitRepo, e: GitIndexEntry, full: Str, loaded: GitLoadedIndex) -> GitChange
+    let kind = type_of(e.stat.mode)
+    if kind == 0o160000
+        return submodule_change(e, full)
+    let is_link = fs.is_symlink(full)
+    if not is_link and not fs.is_file(full)
+        return GitDeleted
+    if is_link != (kind == 0o120000)
+        return GitTypeChanged
+    let mode = fs.file_mode(full) ?? 0
+    let exec_differs = kind == 0o100000 and (e.stat.mode & 0o100) != (mode & 0o100)
+    let size = fs.size(full) ?? -1
+    let when = fs.file_mtime(full) ?? 0
+    let clean_stat = not is_link and size == e.stat.size and when == e.stat.mtime_seconds
+        and not gitindex.is_racy(e, loaded.mtime_seconds, loaded.mtime_nanos)
+    if clean_stat
+        if exec_differs
+            return GitModified
+        return GitUnchanged
+    let content = if is_link
+        bytes.from_str(fs.read_link(full) ?? "")
+    else
+        fs.read_bytes(full) ?? bytes.zeros(0)
+    let now = gitobj.oid_of(GitKindBlob, content, r.algo)
+    if not gitobj.oid_eq(now, e.oid) or exec_differs
+        return GitModified
+    GitUnchanged
+
+fn merge_entries(staged: [GitStatusEntry], unstaged: [GitStatusEntry],
+                 loaded: GitLoadedIndex) -> [GitStatusEntry]
+    var out: [GitStatusEntry] = []
+    var by_path = HashSet.new()
+    for e in staged
+        by_path.insert(e.path)
+        list.push(out, e)
+    for u in unstaged
+        if by_path.contains(u.path)
+            for i in 0..list.len(out)
+                if out[i].path == u.path
+                    let s = out[i]
+                    out[i] = GitStatusEntry { path: s.path,
+                        staged: s.staged,
+                        unstaged: u.unstaged,
+                        conflicted: s.conflicted,
+                        from_path: s.from_path }
+        else
+            list.push(out, u)
+    var marked = HashSet.new()
+    for e in loaded.index.entries
+        if e.stage != 0
+            let p = gitindex.path_of(e, loaded.bytes)
+            if not marked.contains(p)
+                marked.insert(p)
+                list.push(out, GitStatusEntry { path: p,
+                    staged: GitUnchanged,
+                    unstaged: GitUnchanged,
+                    conflicted: true,
+                    from_path: "" })
+    list.sort_by(out, e => e.path)
+    out
+
+fn walk_untracked(r: GitRepo, dir: Str, parents: [gitignore.GitIgnoreFile], tracked: HashSet,
+                  dirs: HashSet, limit: Int, var found: [Str])
+    var files = parents[:]
+    let here = r.work_dir + (if dir == "" then "" else "/" + dir)
+    let own = fs.read_or(here + "/.gitignore", "")
+    if own != ""
+        list.push(files, gitignore.parse_gitignore(dir, own))
+    var names = fs.read_dir(here)
+    list.sort(names)
+    for name in names
+        if list.len(found) >= limit
+            return
+        if name == ".git"
+            continue
+        let rel = if dir == ""
+            name
+        else
+            dir + "/" + name
+        let full = r.work_dir + "/" + rel
+        if fs.is_dir(full) and not fs.is_symlink(full)
+            if gitignore.gitignore_matches(files, rel, true)
+                continue
+            if fs.exists(full + "/.git") and not dirs.contains(rel)
+                list.push(found, rel + "/")
+            else
+                walk_untracked(r, rel, files, tracked, dirs, limit, var found)
+        else if not tracked.contains(rel) and not gitignore.gitignore_matches(files, rel, false)
+            list.push(found, rel)
+
+// A set of final lines being traced to the commit that wrote them.
+struct Suspect
+    commit: GitOid
+    path: Str
+    // The file's id in this commit.
+    blob: GitOid
+    time: Int
+    // (line in the file at the tip, line in this commit's copy), 1-based
+    lines: [(Int, Int)]
+
+struct CommitInfo
+    tree: GitOid
+    parents: [GitOid]
+    time: Int
+
+fn commit_info(r: GitRepo, o: GitOid) -> Result<CommitInfo, GitRepoFault>
+    let obj = gitrepo.read_object(r, o)!
+    match gitobj.parse_commit(obj.payload)
+        Ok(c)  => Ok(CommitInfo { tree: c.tree, parents: c.parents, time: c.committer.when_unix })
+        Err(e) => Err(GitCorruptObject(gitobj.oid_hex(o), e))
+
+// The file at a path in a tree, when it is a file.
+fn blob_in(r: GitRepo, tree: GitOid, p: Str) -> Result<?GitOid, GitRepoFault>
+    match gitrepo.entry_at_path(r, tree, p)!
+        Some(e) =>
+            if is_dir_mode(e.mode)
+                Ok(None)
+            else
+                Ok(Some(e.oid))
+        None    => Ok(None)
+
+// Where a path came from in the parent, when the commit renamed it.
+fn path_in_parent(r: GitRepo, parent_tree: GitOid, child_tree: GitOid,
+                  p: Str) -> Result<Str, GitRepoFault>
+    let changes = diff_raw(r, parent_tree, child_tree, "")!
+    let found = entries_of(r, changes, default_rename_options(), false)!
+    for e in found
+        if e.path == p and e.from_path != ""
+            return Ok(e.from_path)
+    Ok("")
+
+fn blame_walk(r: GitRepo, tip: GitOid, p: Str, budget: Int) -> Result<GitBlame, GitRepoFault>
+    let tip_info = commit_info(r, tip)!
+    let tip_blob = match blob_in(r, tip_info.tree, p)!
+        Some(b) => b
+        None    =>
+            return Err(GitObjectNotFound(p))
+    let first = gitrepo.read_object(r, tip_blob)!
+    let total = diffunit.token_count(gitdiff.tokenise_blobs(first.payload, first.payload).a)
+    var start: [(Int, Int)] = []
+    for i in 1..total + 1
+        list.push(start, (i, i))
+    var queue = [Suspect { commit: tip, path: p, blob: tip_blob, time: tip_info.time, lines: start }]
+    var done: [GitBlameLine] = []
+    var walked = 0
+    var exhausted = false
+    while list.len(queue) > 0
+        var best = 0
+        for i in 1..list.len(queue)
+            if queue[i].time > queue[best].time
+                best = i
+        let s = queue[best]
+        queue = list.concat(queue[:best], queue[best + 1:])
+        if walked >= budget
+            exhausted = true
+            for l in s.lines
+                list.push(done, GitBlameLine { line: l.0,
+                    commit: s.commit,
+                    original_line: l.1,
+                    original_path: s.path })
+            continue
+        walked = walked + 1
+        let info = commit_info(r, s.commit)!
+        let mine = gitrepo.read_object(r, s.blob)!
+        var remaining = s.lines[:]
+        for parent in info.parents
+            if list.len(remaining) == 0
+                break
+            let pinfo = commit_info(r, parent)!
+            var source = s.path
+            var pblob = blob_in(r, pinfo.tree, source)!
+            if pblob == None
+                let moved = path_in_parent(r, pinfo.tree, info.tree, s.path)!
+                if moved != ""
+                    source = moved
+                    pblob = blob_in(r, pinfo.tree, source)!
+            match pblob
+                None     => ()
+                Some(pb) =>
+                    let theirs = gitrepo.read_object(r, pb)!
+                    let script = diffscript.diff(gitdiff.tokenise_blobs(theirs.payload, mine.payload),
+                        diffscript.default_options())
+                    var passed: [(Int, Int)] = []
+                    var kept: [(Int, Int)] = []
+                    for l in remaining
+                        let mapped = map_line(script, l.1)
+                        if mapped > 0
+                            list.push(passed, (l.0, mapped))
+                        else
+                            list.push(kept, l)
+                    remaining = kept
+                    if list.len(passed) > 0
+                        var merged = false
+                        for i in 0..list.len(queue)
+                            if gitobj.oid_eq(queue[i].commit, parent) and queue[i].path == source
+                                queue[i] = Suspect { commit: queue[i].commit,
+                                    path: queue[i].path,
+                                    blob: queue[i].blob,
+                                    time: queue[i].time,
+                                    lines: list.concat(queue[i].lines, passed) }
+                                merged = true
+                        if not merged
+                            list.push(queue, Suspect { commit: parent,
+                                path: source,
+                                blob: pb,
+                                time: pinfo.time,
+                                lines: passed })
+        for l in remaining
+            list.push(done,
+                GitBlameLine { line: l.0, commit: s.commit, original_line: l.1, original_path: s.path })
+    list.sort_by(done, l => l.line)
+    Ok(GitBlame { lines: done, exhausted: exhausted, commits_walked: walked })
+
+// The line of the parent's copy that this line of the child's copy is equal to, or 0.
+fn map_line(script: diffscript.DiffScript, line: Int) -> Int
+    for op in script.ops
+        match op
+            DiffEqual(a, b) =>
+                if line - 1 >= b.start and line - 1 < b.end
+                    return a.start + (line - 1 - b.start) + 1
+            _               => ()
+    0
+
+fn append_all(var out: [RawChange], more: [RawChange])
+    for c in more
+        list.push(out, c)
+
+fn append_flat(var out: [FlatEntry], more: [FlatEntry])
+    for c in more
+        list.push(out, c)
+
+// workaround(a-field-passed-from-an-optional-bound-by-coalesce-is-emptied-in-the-source-list): the entry is copied out, because passing a field of one read from an optional empties it in the list
+fn copy_flat(x: FlatEntry) -> FlatEntry
+    FlatEntry { path: x.path, mode: x.mode, oid: copy_oid(x.oid) }
+
+fn copy_oid(o: GitOid) -> GitOid
+    GitOid { bytes: list.clone(o.bytes), algo: o.algo }
+
+// A submodule is as modified as the commit its own HEAD is at, when it has been checked out.
+fn submodule_change(e: GitIndexEntry, full: Str) -> GitChange
+    if not fs.is_dir(full)
+        return GitDeleted
+    if not fs.exists(full + "/.git")
+        return GitUnchanged
+    match submodule_head(full)
+        Some(c) =>
+            if gitobj.oid_eq(c, e.oid)
+                GitUnchanged
+            else
+                GitModified
+        None    => GitUnchanged
+
+// The commit a checked-out submodule is at, when it can be read.
+fn submodule_head(full: Str) -> ?GitOid
+    match gitrepo.open_from(full)
+        Err(_)  => None
+        Ok(sub) =>
+            match gitrepo.head(sub)
+                Ok(h)  => h.commit
+                Err(_) => None

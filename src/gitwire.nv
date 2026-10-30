@@ -1,8 +1,6 @@
 // gitwire.nv — the smart HTTP protocol, scoped to what a package
 // manager needs.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE SCOPE IS HONEST AND IT IS SMALL.  This is the READ half of git's
 // smart HTTP transport: list the refs a server has, and fetch a pack of
 // the objects behind some of them.  That is `ls-remote` and `clone
@@ -39,13 +37,17 @@
 // nothing.  What it does with the pack it receives is the caller's, and
 // `gitrepo.write_object` is where `[fs]` is spent.
 
+use std.bytes
+use std.list
+use std.str
+use std.http.client
+use gitobj
+
 // One advertised ref.
 //
 // `peeled` is what the server sends for an annotated tag when the
 // client asked for it — and asking is one word in the request, so a
 // client that did not has to fetch every tag object to find the commits.
-use gitobj
-
 pub struct GitRemoteRef
     name: Str
     oid: GitOid
@@ -96,7 +98,15 @@ impl Error for GitWireFault
     // A status names the number, because 401 and 404 lead to opposite
     // actions and "the fetch failed" leads to neither.
     fn message(self) -> Str
-        todo("git-nv.gitwire.GitWireFault.message")
+        match self
+            GitWireUnreachable(url, detail) => "git remote: could not reach ${url}: ${detail}; trying again may help"
+            GitWireHttpStatus(status, url)  => "git remote: ${url} answered ${status}${status_advice(status)}"
+            GitWireNotSmartHttp(ct)         => "git remote: the server answered '${ct}', which is not the git protocol; a login page is the usual cause"
+            GitWireBadPacket(at)            => "git remote: a packet at byte ${at} of the answer is not framed correctly"
+            GitWireNoProtocol(detail)       => "git remote: the server speaks neither protocol 2 nor 0: ${detail}"
+            GitWireServerError(text)        => "git remote: the server says: ${text}"
+            GitWireMissingCapability(name)  => "git remote: the server does not offer ${name}"
+            GitWireUnexpectedShallow        => "git remote: the server sent a shallow boundary that was not asked for"
 
 // What a client needs to talk to one repository.
 //
@@ -125,7 +135,7 @@ pub struct GitRemote
 //     println(gitwire.remote("https://github.com/novolang/cli").url)
 // ```
 pub fn remote(url: Str) -> GitRemote []
-    todo("git-nv.gitwire.remote")
+    GitRemote { url: url, authorization: "", timeout_seconds: 30.0, agent: "git-nv/0.1" }
 
 // The same remote with an `Authorization` header value.
 //
@@ -138,7 +148,10 @@ pub fn remote(url: Str) -> GitRemote []
 //     println(r.url)
 // ```
 pub fn with_authorization(r: GitRemote, header_value: Str) -> GitRemote []
-    todo("git-nv.gitwire.with_authorization")
+    GitRemote { url: r.url,
+        authorization: header_value,
+        timeout_seconds: r.timeout_seconds,
+        agent: r.agent }
 
 // The refs the server has, optionally under a prefix.
 //
@@ -154,15 +167,50 @@ pub fn with_authorization(r: GitRemote, header_value: Str) -> GitRemote []
 // ```novo
 // use gitwire
 //
-// fn tags(r: GitRemote) -> Result<[GitRemoteRef], GitWireFault> [net]
+// fn tags(r: GitRemote) -> Result<[GitRemoteRef], GitWireFault> [io, net, time, async]
 //     gitwire.ls_refs(r, ["refs/tags/"], true)
 //
 // fn main() [io]
 //     println("the tags a server has")
 // ```
 pub fn ls_refs(r: GitRemote, prefixes: [Str],
-               peel: Bool) -> Result<[GitRemoteRef], GitWireFault> [net]
-    todo("git-nv.gitwire.ls_refs")
+               peel: Bool) -> Result<[GitRemoteRef], GitWireFault> [io, net, time, async]
+    let ad = parse_advertisement(get_advertisement(r)!)!
+    let caps = GitCapabilities { version: ad.version, names: ad.names, algo: ad.algo }
+    if caps.version == 0
+        return Ok(ad_refs(ad, prefixes, peel))
+    if not has_capability(caps, "ls-refs")
+        return Err(GitWireMissingCapability("ls-refs"))
+    var body = pkt_line("command=ls-refs\n") + pkt_line("agent=" + r.agent + "\n")
+    if has_capability(caps, "object-format")
+        body = body + pkt_line("object-format=" + algo_name(caps.algo) + "\n")
+    body = body + delim_pkt() + pkt_line("symrefs\n")
+    if peel
+        body = body + pkt_line("peel\n")
+    for p in prefixes
+        body = body + pkt_line("ref-prefix " + p + "\n")
+    body = body + flush_pkt()
+    let reply = post(r, body)!
+    var out: [GitRemoteRef] = []
+    var at = 0
+    let n = bytes.len(reply)
+    while at < n
+        let p = match read_pkt(reply, at)!
+            Some(p) => p
+            None    =>
+                return Err(GitWireBadPacket(at))
+        at = at + p.consumed
+        match p.kind
+            GitPktData =>
+                let line = trim_nl(gitobj.span_str(reply, p.payload_at, p.payload_len))
+                if str.starts_with(line, "ERR ")
+                    return Err(GitWireServerError(str.slice(line, 4, str.len(line))))
+                match parse_ref_line(line, caps.algo)
+                    Some(x) => list.push(out, x)
+                    None    =>
+                        return Err(GitWireBadPacket(p.payload_at))
+            _          => ()
+    Ok(out)
 
 // Fetch a pack containing these objects.
 //
@@ -178,15 +226,72 @@ pub fn ls_refs(r: GitRemote, prefixes: [Str],
 // ```novo
 // use gitwire
 //
-// fn get(r: GitRemote, want: GitOid) -> Result<GitFetched, GitWireFault> [net]
+// fn get(r: GitRemote, want: GitOid) -> Result<GitFetched, GitWireFault> [io, net, time, async]
 //     gitwire.fetch(r, [want], [], 1)
 //
 // fn main() [io]
 //     println("a pack, fetched")
 // ```
 pub fn fetch(r: GitRemote, want: [GitOid], have: [GitOid],
-             depth: Int) -> Result<GitFetched, GitWireFault> [net]
-    todo("git-nv.gitwire.fetch")
+             depth: Int) -> Result<GitFetched, GitWireFault> [io, net, time, async]
+    let caps = capabilities(r)!
+    if caps.version == 0
+        return Err(GitWireNoProtocol("fetching needs protocol version 2"))
+    if not has_capability(caps, "fetch")
+        return Err(GitWireMissingCapability("fetch"))
+    if depth > 0 and not str.contains(capability_value(caps, "fetch"), "shallow")
+        return Err(GitWireMissingCapability("shallow"))
+    var body = pkt_line("command=fetch\n") + pkt_line("agent=" + r.agent + "\n")
+    if has_capability(caps, "object-format")
+        body = body + pkt_line("object-format=" + algo_name(caps.algo) + "\n")
+    body = body + delim_pkt() + pkt_line("thin-pack\n") + pkt_line("ofs-delta\n")
+    for w in want
+        body = body + pkt_line("want " + gitobj.oid_hex(w) + "\n")
+    for h in have
+        body = body + pkt_line("have " + gitobj.oid_hex(h) + "\n")
+    if depth > 0
+        body = body + pkt_line("deepen " + str.from_int(depth) + "\n")
+    body = body + pkt_line("done\n") + flush_pkt()
+    let reply = post(r, body)!
+    var pack: [Bytes] = []
+    var shallow: [GitOid] = []
+    var progress = ""
+    var section = ""
+    var at = 0
+    let n = bytes.len(reply)
+    while at < n
+        let p = match read_pkt(reply, at)!
+            Some(p) => p
+            None    =>
+                return Err(GitWireBadPacket(at))
+        at = at + p.consumed
+        match p.kind
+            GitPktData  =>
+                if section == "packfile"
+                    let channel = sideband_of(reply, p)
+                    let data = bytes.slice(reply, p.payload_at + 1, p.payload_at + p.payload_len)
+                    if channel == 1
+                        list.push(pack, bytes.clone(data))
+                    else if channel == 2
+                        progress = progress + bytes.to_str(data)
+                    else if channel == 3
+                        return Err(GitWireServerError(trim_nl(bytes.to_str(data))))
+                else
+                    let line = trim_nl(gitobj.span_str(reply, p.payload_at, p.payload_len))
+                    if str.starts_with(line, "ERR ")
+                        return Err(GitWireServerError(str.slice(line, 4, str.len(line))))
+                    if line == "packfile" or line == "shallow-info" or line == "acknowledgments" or line == "wanted-refs"
+                        section = line
+                    else if section == "shallow-info" and str.starts_with(line, "shallow ")
+                        if depth <= 0
+                            return Err(GitWireUnexpectedShallow)
+                        match gitobj.oid_of_hex(str.slice(line, 8, str.len(line)), caps.algo)
+                            Some(o) => list.push(shallow, o)
+                            None    =>
+                                return Err(GitWireBadPacket(p.payload_at))
+            GitPktDelim => ()
+            _           => ()
+    Ok(GitFetched { pack: bytes.concat(pack), shallow: shallow, progress: progress })
 
 // What a fetch produced.
 pub struct GitFetched
@@ -226,14 +331,15 @@ pub struct GitCapabilities
 // ```novo
 // use gitwire
 //
-// fn ask(r: GitRemote) -> Result<GitCapabilities, GitWireFault> [net]
+// fn ask(r: GitRemote) -> Result<GitCapabilities, GitWireFault> [io, net, time, async]
 //     gitwire.capabilities(r)
 //
 // fn main() [io]
 //     println("what a server offers")
 // ```
-pub fn capabilities(r: GitRemote) -> Result<GitCapabilities, GitWireFault> [net]
-    todo("git-nv.gitwire.capabilities")
+pub fn capabilities(r: GitRemote) -> Result<GitCapabilities, GitWireFault> [io, net, time, async]
+    let ad = parse_advertisement(get_advertisement(r)!)!
+    Ok(GitCapabilities { version: ad.version, names: ad.names, algo: ad.algo })
 
 // Does this capability set include this name?
 //
@@ -251,7 +357,10 @@ pub fn capabilities(r: GitRemote) -> Result<GitCapabilities, GitWireFault> [net]
 //     println("whether a server offers a capability")
 // ```
 pub fn has_capability(c: GitCapabilities, name: Str) -> Bool []
-    todo("git-nv.gitwire.has_capability")
+    for n in c.names
+        if n == name or str.starts_with(n, name + "=") or str.starts_with(n, name + " ")
+            return true
+    false
 
 // Frame a payload as a `pkt-line`.
 //
@@ -270,7 +379,8 @@ pub fn has_capability(c: GitCapabilities, name: Str) -> Bool []
 //     println("a request line, framed")
 // ```
 pub fn pkt_line(payload: Str) -> Bytes []
-    todo("git-nv.gitwire.pkt_line")
+    let n = str.len(payload) + 4
+    bytes.concat([bytes.from_str(str.pad_left(hex4(n), 4, "0")), bytes.from_str(payload)])
 
 // The flush packet, `0000`.
 //
@@ -281,7 +391,7 @@ pub fn pkt_line(payload: Str) -> Bytes []
 //     println("${bytes.len(gitwire.flush_pkt())}")
 // ```
 pub fn flush_pkt() -> Bytes []
-    todo("git-nv.gitwire.flush_pkt")
+    bytes.from_str("0000")
 
 // The delimiter packet, `0001`, which v2 uses between a command and its
 // arguments.
@@ -293,7 +403,7 @@ pub fn flush_pkt() -> Bytes []
 //     println("${bytes.len(gitwire.delim_pkt())}")
 // ```
 pub fn delim_pkt() -> Bytes []
-    todo("git-nv.gitwire.delim_pkt")
+    bytes.from_str("0001")
 
 // Read one `pkt-line` out of a buffer.
 //
@@ -312,7 +422,26 @@ pub fn delim_pkt() -> Bytes []
 //     println("one packet, out of a response")
 // ```
 pub fn read_pkt(buf: Bytes, at: Int) -> Result<?GitPacket, GitWireFault> []
-    todo("git-nv.gitwire.read_pkt")
+    let n = bytes.len(buf)
+    if at < 0 or n - at < 4
+        return Ok(None)
+    var len = 0
+    for i in 0..4
+        let d = hex_val(bytes.byte_at(buf, at + i) ?? 0)
+        if d < 0
+            return Err(GitWireBadPacket(at))
+        len = len * 16 + d
+    if len == 0
+        return Ok(Some(GitPacket { kind: GitPktFlush, payload_at: at + 4, payload_len: 0, consumed: 4 }))
+    if len == 1
+        return Ok(Some(GitPacket { kind: GitPktDelim, payload_at: at + 4, payload_len: 0, consumed: 4 }))
+    if len == 2
+        return Ok(Some(GitPacket { kind: GitPktResponseEnd, payload_at: at + 4, payload_len: 0, consumed: 4 }))
+    if len < 4
+        return Err(GitWireBadPacket(at))
+    if at + len > n
+        return Ok(None)
+    Ok(Some(GitPacket { kind: GitPktData, payload_at: at + 4, payload_len: len - 4, consumed: len }))
 
 // One framed packet.
 pub struct GitPacket
@@ -349,7 +478,9 @@ pub enum GitPacketKind
 //     println("which channel a packet is on")
 // ```
 pub fn sideband_of(buf: Bytes, p: GitPacket) -> Int []
-    todo("git-nv.gitwire.sideband_of")
+    if p.payload_len < 1
+        return 0
+    bytes.byte_at(buf, p.payload_at) ?? 0
 
 // The URL a v2 request is POSTed to: `<url>/git-upload-pack`.
 //
@@ -360,7 +491,7 @@ pub fn sideband_of(buf: Bytes, p: GitPacket) -> Int []
 //     println(gitwire.upload_pack_url("https://example.com/a/b"))
 // ```
 pub fn upload_pack_url(url: Str) -> Str []
-    todo("git-nv.gitwire.upload_pack_url")
+    trim_slash(url) + "/git-upload-pack"
 
 // The URL the capability advertisement is fetched from:
 // `<url>/info/refs?service=git-upload-pack`.
@@ -372,7 +503,7 @@ pub fn upload_pack_url(url: Str) -> Str []
 //     println(gitwire.info_refs_url("https://example.com/a/b"))
 // ```
 pub fn info_refs_url(url: Str) -> Str []
-    todo("git-nv.gitwire.info_refs_url")
+    trim_slash(url) + "/info/refs?service=git-upload-pack"
 
 // Is this URL one this package can speak to?
 //
@@ -387,7 +518,7 @@ pub fn info_refs_url(url: Str) -> Str []
 //     println("${gitwire.is_supported_url("ssh://git@example.com/a/b")}")
 // ```
 pub fn is_supported_url(url: Str) -> Bool []
-    todo("git-nv.gitwire.is_supported_url")
+    str.starts_with(url, "https://") or str.starts_with(url, "http://")
 
 // Is this fault worth trying again?
 //
@@ -406,4 +537,211 @@ pub fn is_supported_url(url: Str) -> Bool []
 //     println("whether a failed fetch is worth repeating")
 // ```
 pub fn is_retryable(f: GitWireFault) -> Bool []
-    todo("git-nv.gitwire.is_retryable")
+    match f
+        GitWireUnreachable(_, _) => true
+        GitWireHttpStatus(s, _)  => s >= 500
+        _                        => false
+
+// Helpers.  None of these is public.
+
+fn trim_slash(url: Str) -> Str
+    var u = url
+    while str.ends_with(u, "/")
+        u = str.slice(u, 0, str.len(u) - 1)
+    u
+
+fn trim_nl(s: Str) -> Str
+    if str.ends_with(s, "\n")
+        str.slice(s, 0, str.len(s) - 1)
+    else
+        s
+
+fn hex4(n: Int) -> Str
+    let digits = "0123456789abcdef"
+    str.slice(digits, n / 4096 % 16, n / 4096 % 16 + 1) + str.slice(digits, n / 256 % 16, n / 256 % 16 + 1)
+        + str.slice(digits, n / 16 % 16, n / 16 % 16 + 1) + str.slice(digits, n % 16, n % 16 + 1)
+
+fn hex_val(b: Int) -> Int
+    if b >= '0' and b <= '9'
+        return b - '0'
+    if b >= 'a' and b <= 'f'
+        return b - 'a' + 10
+    if b >= 'A' and b <= 'F'
+        return b - 'A' + 10
+    -1
+
+fn status_advice(status: Int) -> Str
+    if status == 401 or status == 403
+        "; it wants a credential"
+    else if status == 404
+        "; the repository is not there, or is private"
+    else if status >= 500
+        "; trying again may help"
+    else
+        ""
+
+fn algo_name(a: GitHashAlgo) -> Str
+    match a
+        GitSha1   => "sha1"
+        GitSha256 => "sha256"
+
+fn algo_of_names(names: [Str]) -> GitHashAlgo
+    for n in names
+        if n == "object-format=sha256"
+            return GitSha256
+    GitSha1
+
+// The text after the `=` of a capability, or "".
+fn capability_value(c: GitCapabilities, name: Str) -> Str
+    for n in c.names
+        if str.starts_with(n, name + "=")
+            return str.slice(n, str.len(name) + 1, str.len(n))
+    ""
+
+fn client_for(r: GitRemote) -> HttpClient
+    var c = HttpClient.new(trim_slash(r.url) + "/").with_timeout(r.timeout_seconds * 1000.0).with_redirects(5)
+    c = c.with_header("Git-Protocol", "version=2").with_header("User-Agent", r.agent)
+    if r.authorization != ""
+        c = c.with_header("Authorization", r.authorization)
+    c
+
+// One exchange; the body of a 200 answer with the content type asked for.
+fn exchange(r: GitRemote, method: Str, target: Str, body: Bytes, sent: Str,
+            wanted: Str) -> Result<Bytes, GitWireFault>
+    if not is_supported_url(r.url)
+        return Err(GitWireUnreachable(r.url, "only http and https are spoken"))
+    var c = client_for(r)
+    if sent != ""
+        c = c.with_header("Content-Type", sent).with_header("Accept", wanted)
+    let reply = match c.send(method, target, body)
+        Ok(x)  => x
+        Err(e) =>
+            return Err(GitWireUnreachable(r.url, http.client.error_text(e)))
+    if reply.status != 200
+        return Err(GitWireHttpStatus(reply.status, r.url))
+    let ct = http.client.header_or(reply, "Content-Type", "")
+    if not str.starts_with(ct, wanted)
+        return Err(GitWireNotSmartHttp(ct))
+    Ok(bytes.clone(reply.body))
+
+fn get_advertisement(r: GitRemote) -> Result<Bytes, GitWireFault>
+    exchange(r,
+        "GET",
+        "info/refs?service=git-upload-pack",
+        bytes.zeros(0),
+        "",
+        "application/x-git-upload-pack-advertisement")
+
+fn post(r: GitRemote, body: Bytes) -> Result<Bytes, GitWireFault>
+    exchange(r,
+        "POST",
+        "git-upload-pack",
+        body,
+        "application/x-git-upload-pack-request",
+        "application/x-git-upload-pack-result")
+
+// `<oid> <name>[ symref-target:<x>][ peeled:<oid>]`
+fn parse_ref_line(line: Str, algo: GitHashAlgo) -> ?GitRemoteRef
+    let parts = str.split(line, " ")
+    if list.len(parts) < 2
+        return None
+    let oid = gitobj.oid_of_hex(parts[0], algo) ?? gitobj.null_oid(algo)
+    if gitobj.oid_is_null(oid) and parts[0] != str.repeat("0", 2 * gitobj.oid_width(algo))
+        return None
+    var peeled: ?GitOid = None
+    var target = ""
+    for i in 2..list.len(parts)
+        if str.starts_with(parts[i], "symref-target:")
+            target = str.slice(parts[i], 14, str.len(parts[i]))
+        else if str.starts_with(parts[i], "peeled:")
+            peeled = gitobj.oid_of_hex(str.slice(parts[i], 7, str.len(parts[i])), algo)
+    Some(GitRemoteRef { name: parts[1], oid: oid, peeled: peeled, symref_target: target })
+
+// What an advertisement says: the protocol version, the capabilities, and for
+// protocol 0 the refs it lists.
+struct Advert
+    version: Int
+    names: [Str]
+    algo: GitHashAlgo
+    refs: [GitRemoteRef]
+
+fn parse_advertisement(reply: Bytes) -> Result<Advert, GitWireFault>
+    let n = bytes.len(reply)
+    var at = 0
+    var lines: [Str] = []
+    var version = 0
+    var caps: [Str] = []
+    var algo = GitSha1
+    var refs: [GitRemoteRef] = []
+    var seen_ref = false
+    while at < n
+        let p = match read_pkt(reply, at)!
+            Some(p) => p
+            None    =>
+                return Err(GitWireBadPacket(at))
+        at = at + p.consumed
+        match p.kind
+            GitPktData  =>
+                var line = trim_nl(gitobj.span_str(reply, p.payload_at, p.payload_len))
+                if str.starts_with(line, "ERR ")
+                    return Err(GitWireServerError(str.slice(line, 4, str.len(line))))
+                if line == "version 2"
+                    version = 2
+                else if version == 2
+                    list.push(lines, line)
+                else if not str.starts_with(line, "# service=")
+                    let nul = str.index(line, "\u{0}") ?? -1
+                    if nul >= 0 and not seen_ref
+                        caps = str.words(str.slice(line, nul + 1, str.len(line)))
+                        algo = algo_of_names(caps)
+                        line = str.slice(line, 0, nul)
+                    seen_ref = true
+                    let parts = str.split(line, " ")
+                    if list.len(parts) == 2
+                        let o = gitobj.oid_of_hex(parts[0], algo)
+                        if o == None
+                            return Err(GitWireBadPacket(p.payload_at))
+                        let id = o ?? gitobj.null_oid(algo)
+                        if str.ends_with(parts[1], "^{}")
+                            let last = list.len(refs) - 1
+                            if last >= 0
+                                refs[last] = GitRemoteRef { name: refs[last].name,
+                                    oid: refs[last].oid,
+                                    peeled: Some(id),
+                                    symref_target: refs[last].symref_target }
+                        else
+                            list.push(refs, GitRemoteRef { name: parts[1],
+                                oid: id,
+                                peeled: None,
+                                symref_target: "" })
+            GitPktFlush =>
+                if version == 2
+                    at = n
+            _           => ()
+    if version == 2
+        return Ok(Advert { version: 2, names: lines, algo: algo_of_names(lines), refs: [] })
+    if not seen_ref
+        return Err(GitWireNoProtocol("the advertisement holds no version line and no refs"))
+    Ok(Advert { version: 0, names: caps, algo: algo, refs: refs })
+
+// The refs of a protocol 0 advertisement under these prefixes.
+fn ad_refs(ad: Advert, prefixes: [Str], peel: Bool) -> [GitRemoteRef]
+    var out: [GitRemoteRef] = []
+    for x in ad.refs
+        if matches_prefix(x.name, prefixes)
+            if peel
+                list.push(out, x)
+            else
+                list.push(out, GitRemoteRef { name: x.name,
+                    oid: x.oid,
+                    peeled: None,
+                    symref_target: x.symref_target })
+    out
+
+fn matches_prefix(name: Str, prefixes: [Str]) -> Bool
+    if list.len(prefixes) == 0
+        return true
+    for p in prefixes
+        if str.starts_with(name, p)
+            return true
+    false

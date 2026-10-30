@@ -18,43 +18,46 @@
 use std.test
 use std.list
 use gitwork
+use gitignore
+use gitdiff
+use gitindex
 use diffscript
 use gitindex
 use gitobj
 use gitrepo
 
 fn rules(text: Str) -> [GitIgnoreFile]
-    [gitwork.parse_gitignore("", text)]
+    [gitignore.parse_gitignore("", text)]
 
 @test
 fn test_an_unanchored_pattern_matches_at_any_depth() [io]
     let r = rules("build\n")
 
     test.case("at the root")
-    test.assert(gitwork.gitignore_matches(r, "build", true))
+    test.assert(gitignore.gitignore_matches(r, "build", true))
 
     test.case("and nested, which is what makes it unanchored")
-    test.assert(gitwork.gitignore_matches(r, "src/build", true))
+    test.assert(gitignore.gitignore_matches(r, "src/build", true))
 
 @test
 fn test_a_pattern_with_a_slash_is_anchored() [io]
     let r = rules("src/build\n")
 
     test.case("where the rule says")
-    test.assert(gitwork.gitignore_matches(r, "src/build", true))
+    test.assert(gitignore.gitignore_matches(r, "src/build", true))
 
     test.case("and nowhere else, which is the rule most ports miss")
-    test.assert(gitwork.gitignore_matches(r, "other/src/build", true) == false)
-    test.assert(gitwork.gitignore_matches(r, "build", true) == false)
+    test.assert(gitignore.gitignore_matches(r, "other/src/build", true) == false)
+    test.assert(gitignore.gitignore_matches(r, "build", true) == false)
 
 @test
 fn test_the_last_matching_rule_decides() [io]
     test.case("an exclusion then a negation re-includes")
-    test.assert(gitwork.gitignore_matches(rules("*.log\n!keep.log\n"),
+    test.assert(gitignore.gitignore_matches(rules("*.log\n!keep.log\n"),
                                           "keep.log", false) == false)
 
     test.case("and the other order does not, because order is the semantics")
-    test.assert(gitwork.gitignore_matches(rules("!keep.log\n*.log\n"),
+    test.assert(gitignore.gitignore_matches(rules("!keep.log\n*.log\n"),
                                           "keep.log", false))
 
 @test
@@ -62,48 +65,48 @@ fn test_a_directory_only_rule_does_not_match_a_file() [io]
     let r = rules("build/\n")
 
     test.case("the directory")
-    test.assert(gitwork.gitignore_matches(r, "build", true))
+    test.assert(gitignore.gitignore_matches(r, "build", true))
 
     test.case("and not a file of the same name")
-    test.assert(gitwork.gitignore_matches(r, "build", false) == false)
+    test.assert(gitignore.gitignore_matches(r, "build", false) == false)
 
 @test
 fn test_an_excluded_directory_cannot_be_reopened_from_inside() [io]
     let r = rules("build/\n!build/keep.txt\n")
 
     test.case("the directory is excluded, so the walk never descends")
-    test.assert(gitwork.gitignore_matches(r, "build", true))
+    test.assert(gitignore.gitignore_matches(r, "build", true))
 
     test.case("and the negation inside it re-includes nothing — git's own rule")
-    test.assert(gitwork.gitignore_matches(r, "build/keep.txt", false))
+    test.assert(gitignore.gitignore_matches(r, "build/keep.txt", false))
 
 @test
 fn test_blank_lines_and_comments_are_not_rules() [io]
-    let f = gitwork.parse_gitignore("", "# a comment\n\n*.log\n")
+    let f = gitignore.parse_gitignore("", "# a comment\n\n*.log\n")
 
     test.case("one rule out of three lines")
     test.assert(list.len(f.rules) == 1)
 
 @test
 fn test_the_deeper_file_wins() [io]
-    let stack = [gitwork.parse_gitignore("", "*.log\n"),
-                 gitwork.parse_gitignore("src", "!*.log\n")]
+    let stack = [gitignore.parse_gitignore("", "*.log\n"),
+                 gitignore.parse_gitignore("src", "!*.log\n")]
 
     test.case("the root excludes")
-    test.assert(gitwork.gitignore_matches([stack[0]], "src/a.log", false))
+    test.assert(gitignore.gitignore_matches([stack[0]], "src/a.log", false))
 
     test.case("and the deeper file re-includes, because it is consulted last")
-    test.assert(gitwork.gitignore_matches(stack, "src/a.log", false) == false)
+    test.assert(gitignore.gitignore_matches(stack, "src/a.log", false) == false)
 
 @test
 fn test_a_caller_can_be_told_which_rule_decided() [io]
     test.case("the rule and the file it came from")
-    match gitwork.gitignore_reason(rules("*.log\n"), "a.log", false)
+    match gitignore.gitignore_reason(rules("*.log\n"), "a.log", false)
         Some(m) => test.assert(m.rule.pattern == "*.log")
         None    => test.assert(false)
 
     test.case("and a path nothing matched has no reason")
-    test.assert(gitwork.gitignore_reason(rules("*.log\n"), "a.txt", false) == None)
+    test.assert(gitignore.gitignore_reason(rules("*.log\n"), "a.txt", false) == None)
 
 @test
 fn test_a_path_can_be_in_two_states_at_once() [io]
@@ -158,17 +161,17 @@ fn test_the_rename_defaults_are_gits() [io]
 @test
 fn test_similarity_is_a_percentage_a_person_can_argue_with() [io]
     test.case("identical blobs are wholly alike")
-    test.assert(gitwork.similarity(bytes.from_str("hello"), bytes.from_str("hello")) == 100)
+    test.assert(gitdiff.similarity(bytes.from_str("hello\n"), bytes.from_str("hello\n")) == 100)
 
     test.case("and two blobs with nothing in common are not")
-    test.assert(gitwork.similarity(bytes.from_str("aaaa"), bytes.from_str("zzzz")) < 50)
+    test.assert(gitdiff.similarity(bytes.from_str("aaaa\n"), bytes.from_str("zzzz\n")) < 50)
 
 @test
 fn test_the_stat_fast_path_names_only_the_files_that_must_be_read() [io]
-    let ix = GitIndex { version: 2, entries: [], algo: GitSha1, extensions: [] }
+    let ix = GitIndex { version: 2, entries: [], algo: GitSha1, extensions: [], paths: bytes.zeros(0) }
 
     test.case("an index with nothing in it asks for nothing")
-    test.assert(list.len(gitwork.paths_to_rehash(ix, bytes.from_str(""), [],
+    test.assert(list.len(gitindex.paths_to_rehash(ix, bytes.from_str(""), [],
                                                  true, true)) == 0)
 
 // The working-tree half, named with the `[fs]` rows it declares.  The
@@ -178,7 +181,7 @@ fn test_the_stat_fast_path_names_only_the_files_that_must_be_read() [io]
 fn staged(r: GitRepo) -> Result<[GitStatusEntry], GitRepoFault> [fs]
     gitwork.staged_changes(r, gitwork.default_rename_options())
 
-fn clean(r: GitRepo) -> Result<Bool, GitRepoFault> [fs]
+fn clean(r: GitRepo) -> Result<Bool, GitRepoFault> [fs, io]
     gitwork.is_clean(r)
 
 fn new_files(r: GitRepo) -> Result<[Str], GitRepoFault> [fs]
@@ -193,6 +196,6 @@ fn who(r: GitRepo, tip: GitOid) -> Result<GitBlame, GitRepoFault> [fs]
 @test
 fn test_a_diff_between_two_blobs_is_diff_nvs_script() [io]
     test.case("identical blobs produce a script with nothing changed")
-    let s = gitwork.diff_blobs(bytes.from_str("a\n"), bytes.from_str("a\n"),
+    let s = gitdiff.diff_blobs(bytes.from_str("a\n"), bytes.from_str("a\n"),
                                diffscript.default_options())
     test.assert(diffscript.unchanged(s))

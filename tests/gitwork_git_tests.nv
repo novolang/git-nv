@@ -1,0 +1,313 @@
+// gitwork_git_tests.nv — status, untracked paths, tree differences and blame against the git
+// installed on the machine.
+//
+// Each test builds a repository with git and compares the answer with `git status --porcelain`,
+// `git diff --cached --name-status -M`, `git ls-files --others --exclude-standard`,
+// `git diff-tree -r -M --name-status` and `git blame --line-porcelain`.
+
+use std.test
+use std.bytes
+use std.fs
+use std.list
+use std.process
+use std.str
+use gitobj
+use gitrepo
+use gitwork
+
+fn sh(cmd: Str) -> Str [io]
+    let r = process.run("unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_COMMON_DIR; " + cmd + " 2>&1")
+    str.trim(r.0)
+
+fn git_in(dir: Str, args: Str) -> Str [io]
+    sh("cd '" + dir + "' && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_AUTHOR_NAME=A GIT_AUTHOR_EMAIL=a@x.y GIT_COMMITTER_NAME=A GIT_COMMITTER_EMAIL=a@x.y git " + args)
+
+fn dated(dir: Str, n: Int, args: Str) -> Str [io]
+    sh("cd '" + dir + "' && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_AUTHOR_NAME=A GIT_AUTHOR_EMAIL=a@x.y GIT_COMMITTER_NAME=A GIT_COMMITTER_EMAIL=a@x.y GIT_AUTHOR_DATE='" + str.from_int(1700000000 + n * 100) + " +0000' GIT_COMMITTER_DATE='" + str.from_int(1700000000 + n * 100) + " +0000' git " + args)
+
+fn write(dir: Str, file: Str, text: Str) [io]
+    let _ = sh("mkdir -p \"$(dirname '" + dir + "/" + file + "')\" && printf '%s' '" + text + "' > '" + dir + "/" + file + "'")
+
+fn commit_all(dir: Str, n: Int) [io]
+    let _ = dated(dir, n, "add -A")
+    let _ = dated(dir, n, "commit -q -m 'commit " + str.from_int(n) + "'")
+
+fn dummy() -> GitRepo
+    GitRepo { git_dir: "",
+        common_dir: "",
+        work_dir: "",
+        algo: GitSha1,
+        packs: [],
+        alternates: [],
+        is_bare: true }
+
+fn open_repo(dir: Str) -> GitRepo [io, fs]
+    match gitrepo.open(dir + "/.git")
+        Ok(r)  => r
+        Err(e) =>
+            test.case(e.message())
+            test.assert(false)
+            dummy()
+
+fn lines_of(entries: [GitStatusEntry]) -> Str
+    var out: [Str] = []
+    for e in entries
+        list.push(out, gitwork.porcelain_line(e))
+    list.sort(out)
+    str.join(out, "\n")
+
+fn sorted(text: Str) -> Str
+    var ls = str.split(text, "\n")
+    list.sort(ls)
+    str.join(ls, "\n")
+
+fn big(tag: Str) -> Str
+    "alpha 1 " + tag + "\nbravo 2\ncharlie 3\ndelta 4\necho 5\nfoxtrot 6\ngolf 7\nhotel 8\nindia 9\njuliet 10\nkilo 11\nlima 12\n"
+
+fn base_repo() -> Str [io, fs]
+    let dir = fs.temp_dir()
+    let _ = git_in(dir, "init -q -b main .")
+    write(dir, "keep.txt", "keep\n")
+    write(dir, "edit.txt", "edit\n")
+    write(dir, "gone.txt", "gone\n")
+    write(dir, "unstage.txt", "unstage\n")
+    write(dir, "move.txt", big("one"))
+    write(dir, "move2.txt", big("two") + "extra line\n")
+    write(dir, "script.sh", "#!/bin/sh\n")
+    write(dir, "link-me.txt", "target\n")
+    write(dir, "sub/deep.txt", "deep\n")
+    commit_all(dir, 1)
+    dir
+
+@test
+fn test_status_names_the_changes_git_status_names() [io, fs]
+    let dir = base_repo()
+    test.case("nothing changed")
+    test.assert(gitwork.is_clean(open_repo(dir)) == Ok(true))
+    match gitwork.status(open_repo(dir), gitwork.default_rename_options())
+        Ok(got) => test.assert_eq_str(lines_of(got), "")
+        Err(_)  => test.assert(false)
+
+    write(dir, "edit.txt", "edited\nand more\n")
+    write(dir, "added.txt", "new file\n")
+    let _ = git_in(dir, "add added.txt")
+    let _ = git_in(dir, "rm -q gone.txt")
+    write(dir, "unstage.txt", "staged edit\n")
+    let _ = git_in(dir, "add unstage.txt")
+    write(dir, "unstage.txt", "staged edit\nthen a worktree edit\n")
+    let _ = git_in(dir, "mv move.txt moved.txt")
+    let _ = git_in(dir, "mv move2.txt renamed-with-edit.txt")
+    write(dir, "renamed-with-edit.txt", big("two") + "extra line\nanother\n")
+    let _ = git_in(dir, "add renamed-with-edit.txt")
+    let _ = sh("chmod +x '" + dir + "/keep.txt'")
+    let _ = sh("rm '" + dir + "/sub/deep.txt'")
+    let _ = sh("rm '" + dir + "/link-me.txt' && ln -s target '" + dir + "/link-me.txt'")
+    let _ = sh("chmod -x '" + dir + "/script.sh'")
+    write(dir, "untracked.txt", "not tracked\n")
+
+    test.case("a mixed state, with renames, a type change and a mode change")
+    let want = sorted(git_in(dir, "status --porcelain=v1 --untracked-files=no"))
+    match gitwork.status(open_repo(dir), gitwork.default_rename_options())
+        Err(e)  => test.assert_eq_str(e.message(), "")
+        Ok(got) => test.assert_eq_str(lines_of(got), want)
+    test.assert(gitwork.is_clean(open_repo(dir)) == Ok(false))
+
+    test.case("the staged half alone is what diff --cached lists")
+    match gitwork.staged_changes(open_repo(dir), gitwork.default_rename_options())
+        Err(e)  => test.assert_eq_str(e.message(), "")
+        Ok(got) =>
+            var lines: [Str] = []
+            for e in got
+                test.assert(e.unstaged == GitUnchanged)
+                if e.from_path != ""
+                    match e.staged
+                        GitRenamed(sim) => list.push(lines,
+                            "R" + str.pad_left(str.from_int(sim), 3, "0") + "\t" + e.from_path + "\t" + e.path)
+                        _               => ()
+                else
+                    list.push(lines, gitwork.change_code(e.staged) + "\t" + e.path)
+            test.assert_eq_str(sorted(str.join(lines, "\n")), sorted(git_in(dir, "diff --cached --name-status -M")))
+
+    test.case("with rename detection off a rename is a delete and an add")
+    let off = GitRenameOptions { detect: false, similarity_threshold: 50, rename_limit: 1000 }
+    match gitwork.staged_changes(open_repo(dir), off)
+        Err(_)  => test.assert(false)
+        Ok(got) =>
+            var lines: [Str] = []
+            for e in got
+                list.push(lines, gitwork.change_code(e.staged) + "\t" + e.path)
+            test.assert_eq_str(sorted(str.join(lines, "\n")),
+                sorted(git_in(dir, "-c status.renames=false diff --cached --name-status --no-renames")))
+
+@test
+fn test_a_conflict_is_marked_and_a_fresh_repository_is_clean() [io, fs]
+    let dir = fs.temp_dir()
+    let _ = git_in(dir, "init -q -b main .")
+    test.assert(gitwork.is_clean(open_repo(dir)) == Ok(true))
+    write(dir, "f", "base\n")
+    commit_all(dir, 1)
+    let _ = git_in(dir, "checkout -q -b other")
+    write(dir, "f", "other\n")
+    commit_all(dir, 2)
+    let _ = git_in(dir, "checkout -q main")
+    write(dir, "f", "mine\n")
+    commit_all(dir, 3)
+    let _ = git_in(dir, "merge other")
+    match gitwork.status(open_repo(dir), gitwork.default_rename_options())
+        Err(_)  => test.assert(false)
+        Ok(got) =>
+            test.assert_eq(list.len(got), 1)
+            test.assert(got[0].conflicted)
+            test.assert_eq_str(got[0].path, "f")
+            test.assert_eq_str(gitwork.porcelain_line(got[0]), "UU f")
+    test.assert_eq_str(git_in(dir, "status --porcelain=v1"), "UU f")
+
+@test
+fn test_untracked_paths_are_those_ls_files_others_lists() [io, fs]
+    let dir = base_repo()
+    write(dir, ".gitignore", "*.log\nbuild/\n!keep.log\n")
+    write(dir, "a.log", "x")
+    write(dir, "keep.log", "x")
+    write(dir, "build/out.o", "x")
+    write(dir, "src/new.txt", "x")
+    write(dir, "src/deep/er/file.txt", "x")
+    write(dir, "src/.gitignore", "local\n")
+    write(dir, "src/local", "x")
+    write(dir, "src/other", "x")
+    write(dir, "zzz.txt", "x")
+    write(dir, "a b.txt", "x")
+    let _ = sh("mkdir -p '" + dir + "/nested' && cd '" + dir + "/nested' && git init -q . && echo x > inner.txt")
+    let _ = sh("echo 'hidden.txt' >> '" + dir + "/.git/info/exclude'")
+    write(dir, "hidden.txt", "x")
+    let want = git_in(dir, "ls-files --others --exclude-standard")
+    test.case("every untracked path, in git's order")
+    match gitwork.untracked(open_repo(dir), 1000)
+        Err(e)  => test.assert_eq_str(e.message(), "")
+        Ok(got) => test.assert_eq_str(str.join(got, "\n"), want)
+    test.case("the walk stops at the limit")
+    match gitwork.untracked(open_repo(dir), 3)
+        Ok(got) => test.assert_eq(list.len(got), 3)
+        Err(_)  => test.assert(false)
+    test.case("a bare repository has no working tree to walk")
+    let bare = fs.temp_dir()
+    let _ = git_in(bare, "init -q --bare .")
+    match gitrepo.open(bare)
+        Ok(r)  => test.assert(gitwork.untracked(r, 10) == Ok([]))
+        Err(_) => test.assert(false)
+
+@test
+fn test_tree_differences_are_those_diff_tree_lists() [io, fs]
+    let dir = base_repo()
+    let first = git_in(dir, "rev-parse HEAD")
+    write(dir, "edit.txt", "edited\n")
+    let _ = git_in(dir, "rm -q gone.txt")
+    write(dir, "new/dir/file.txt", "n\n")
+    let _ = git_in(dir, "mv move.txt moved.txt")
+    let _ = git_in(dir, "mv move2.txt renamed-with-edit.txt")
+    write(dir, "renamed-with-edit.txt", big("two") + "extra line\nanother\n")
+    let _ = sh("chmod +x '" + dir + "/keep.txt'")
+    let _ = sh("rm '" + dir + "/script.sh' && ln -s elsewhere '" + dir + "/script.sh'")
+    commit_all(dir, 2)
+    let second = git_in(dir, "rev-parse HEAD")
+    let r = open_repo(dir)
+    let a = tree_of(r, first)
+    let b = tree_of(r, second)
+    test.case("with renames")
+    match gitwork.diff_trees(r, a, b, gitwork.default_rename_options())
+        Err(e)  => test.assert_eq_str(e.message(), "")
+        Ok(got) =>
+            var lines: [Str] = []
+            for e in got
+                match e.staged
+                    GitRenamed(sim) => list.push(lines,
+                        "R" + str.pad_left(str.from_int(sim), 3, "0") + "\t" + e.from_path + "\t" + e.path)
+                    _               => list.push(lines, gitwork.change_code(e.staged) + "\t" + e.path)
+            test.assert_eq_str(sorted(str.join(lines, "\n")),
+                sorted(git_in(dir, "diff-tree -r -M --name-status " + first + " " + second)))
+    test.case("the same tree against itself differs in nothing")
+    test.assert(gitwork.diff_trees(r, b, b, gitwork.default_rename_options()) == Ok([]))
+    test.case("a tree against the empty tree is all additions")
+    match gitwork.diff_trees(r, gitobj.oid_of(GitKindTree, bytes.zeros(0), GitSha1), a, gitwork.default_rename_options())
+        Ok(got) => test.assert_eq(list.len(got), list.len(str.lines(git_in(dir, "ls-tree -r --name-only " + first))))
+        Err(_)  => test.assert(false)
+
+fn tree_of(r: GitRepo, commit: Str) -> GitOid
+    match gitrepo.peel_to_tree(r, gitobj.oid_of_hex(commit, GitSha1) ?? gitobj.null_oid(GitSha1))
+        Ok(t)  => t
+        Err(_) => gitobj.null_oid(GitSha1)
+
+fn blame_lines(b: GitBlame) -> Str
+    var out: [Str] = []
+    for l in b.lines
+        list.push(out,
+            gitobj.oid_hex(l.commit) + " " + str.from_int(l.original_line) + " " + str.from_int(l.line))
+        list.push(out, "f " + l.original_path)
+    str.join(out, "\n")
+
+@test
+fn test_blame_names_the_commit_git_blame_names() [io, fs]
+    let dir = fs.temp_dir()
+    let _ = git_in(dir, "init -q -b main .")
+    write(dir, "f.txt", "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n")
+    commit_all(dir, 1)
+    write(dir, "f.txt", "one\ntwo changed\nthree\nfour\nfive\nsix\nseven\neight\n")
+    commit_all(dir, 2)
+    write(dir, "f.txt", "zero\none\ntwo changed\nthree\nfour\nfive\nsix\nseven\neight\n")
+    commit_all(dir, 3)
+    let _ = git_in(dir, "checkout -q -b side")
+    write(dir, "f.txt", "zero\none\ntwo changed\nthree\nfour\nfive\nsix changed on side\nseven\neight\n")
+    commit_all(dir, 4)
+    let _ = git_in(dir, "checkout -q main")
+    write(dir, "f.txt", "zero\none\ntwo changed\nthree edited on main\nfour\nfive\nsix\nseven\neight\n")
+    commit_all(dir, 5)
+    let _ = dated(dir, 6, "merge -q --no-ff -m merge side")
+    let _ = git_in(dir, "mv f.txt renamed.txt")
+    commit_all(dir, 7)
+    write(dir,
+        "renamed.txt",
+        "zero\none\ntwo changed\nthree edited on main\nfour\nfive\nsix changed on side\nseven\neight\nnine\n")
+    commit_all(dir, 8)
+    let r = open_repo(dir)
+    let tip = gitobj.oid_of_hex(git_in(dir, "rev-parse HEAD"), GitSha1) ?? gitobj.null_oid(GitSha1)
+    let want = sh("cd '" + dir + "' && git blame --line-porcelain -- renamed.txt | awk '/^[0-9a-f]{40} /{print $1\" \"$2\" \"$3} /^filename /{print \"f \" $2}'")
+    test.case("every line, with the line it had and the path it was at")
+    match gitwork.blame(r, tip, "renamed.txt", 100)
+        Err(e) => test.assert_eq_str(e.message(), "")
+        Ok(b)  =>
+            test.assert_eq_str(blame_lines(b), want)
+            test.assert(b.exhausted == false)
+            test.assert(b.commits_walked > 0)
+    test.case("a budget of one stops at the tip and says so")
+    match gitwork.blame(r, tip, "renamed.txt", 1)
+        Err(_) => test.assert(false)
+        Ok(b)  =>
+            test.assert(b.exhausted)
+            test.assert_eq(b.commits_walked, 1)
+            test.assert_eq(list.len(b.lines), 10)
+    test.case("a path that is not in the commit")
+    match gitwork.blame(r, tip, "nothing.txt", 10)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert_eq_str(e.message(), "git: no object nothing.txt")
+
+@test
+fn test_a_change_is_a_letter_and_an_entry_is_two_of_them() [io]
+    test.assert_eq_str(gitwork.change_code(GitUnchanged), " ")
+    test.assert_eq_str(gitwork.change_code(GitAdded), "A")
+    test.assert_eq_str(gitwork.change_code(GitModified), "M")
+    test.assert_eq_str(gitwork.change_code(GitDeleted), "D")
+    test.assert_eq_str(gitwork.change_code(GitRenamed(90)), "R")
+    test.assert_eq_str(gitwork.change_code(GitTypeChanged), "T")
+    let e = GitStatusEntry { path: "p",
+        staged: GitAdded,
+        unstaged: GitModified,
+        conflicted: false,
+        from_path: "" }
+    test.assert_eq_str(gitwork.porcelain_line(e), "AM p")
+    let m = GitStatusEntry { path: "new",
+        staged: GitRenamed(100),
+        unstaged: GitUnchanged,
+        conflicted: false,
+        from_path: "old" }
+    test.assert_eq_str(gitwork.porcelain_line(m), "R  old -> new")
+    let o = gitwork.default_rename_options()
+    test.assert(o.detect and o.similarity_threshold == 50 and o.rename_limit == 1000)

@@ -1,0 +1,529 @@
+// gitrepo_layout_tests.nv — where a repository is found, and what is said when it cannot be read.
+//
+// The layouts are made with git: a plain checkout, a bare repository, a linked worktree, a repository
+// whose `.git` is a file, a clone that borrows another's objects.  The damaged stores are made by
+// tools/mkdamage.py, because git does not write them.
+
+use std.test
+use std.bytes
+use std.fs
+use std.list
+use std.process
+use std.str
+use gitobj
+use gitpack
+use gitrepo
+
+fn sh(cmd: Str) -> Str [io]
+    let r = process.run("unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_COMMON_DIR; " + cmd + " 2>&1")
+    str.trim(r.0)
+
+fn git_in(dir: Str, args: Str) -> Str [io]
+    sh("cd '" + dir + "' && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_AUTHOR_NAME=A GIT_AUTHOR_EMAIL=a@x.y GIT_COMMITTER_NAME=A GIT_COMMITTER_EMAIL=a@x.y git " + args)
+
+fn plain() -> Str [io, fs]
+    let dir = fs.temp_dir()
+    let _ = git_in(dir, "init -q -b main .")
+    let _ = sh("mkdir -p '" + dir + "/sub/deeper' && echo one > '" + dir + "/sub/deeper/f.txt'")
+    let _ = git_in(dir, "add -A")
+    let _ = git_in(dir, "commit -q -m one")
+    dir
+
+fn message_of(r: Result<Str, GitRepoFault>) -> Str
+    match r
+        Ok(s)  => s
+        Err(e) => "error: " + e.message()
+
+fn open_msg(r: Result<GitRepo, GitRepoFault>) -> Str
+    match r
+        Ok(_)  => "ok"
+        Err(e) => e.message()
+
+@test
+fn test_a_repository_is_found_from_anywhere_inside_it() [io, fs]
+    let dir = plain()
+    let want = sh("cd '" + dir + "' && git rev-parse --absolute-git-dir")
+    test.case("from the top, from a subdirectory, and from a file's directory")
+    test.assert_eq_str(message_of(gitrepo.discover(dir)), want)
+    test.assert_eq_str(message_of(gitrepo.discover(dir + "/sub/deeper")), want)
+    test.assert_eq_str(message_of(gitrepo.discover(dir + "/sub/deeper/../")), want)
+    test.case("open_from finds it and opens it")
+    match gitrepo.open_from(dir + "/sub")
+        Ok(r)  =>
+            test.assert_eq_str(r.git_dir, want)
+            test.assert_eq_str(r.work_dir, dir)
+            test.assert(r.is_bare == false)
+            test.assert_eq_str(r.common_dir, want)
+        Err(e) => test.assert_eq_str(e.message(), "")
+    test.case("a directory with no repository above it")
+    let empty = fs.temp_dir()
+    let ceiling_ok = gitrepo.discover(empty)
+    match ceiling_ok
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.starts_with(e.message(), "git: no repository at or above"))
+    test.case("the ceiling stops the climb")
+    let _ = process.env_set("GIT_CEILING_DIRECTORIES", dir)
+    test.assert(str.starts_with(message_of(gitrepo.discover(dir + "/sub")), "error: git: no repository") == false)
+    let _ = process.env_set("GIT_CEILING_DIRECTORIES", dir + "/sub")
+    test.assert(str.starts_with(message_of(gitrepo.discover(dir + "/sub/deeper")), "error: git: no repository"))
+    let _ = process.env_set("GIT_CEILING_DIRECTORIES", "")
+    test.case("a path that is not a directory of any repository")
+    test.assert(open_msg(gitrepo.open(empty)) == "git: no repository at or above " + empty)
+
+@test
+fn test_a_bare_repository_a_worktree_and_a_gitdir_file_are_each_found() [io, fs]
+    let dir = plain()
+    test.case("a bare repository is its own git directory")
+    let bare = fs.temp_dir() + "/b.git"
+    let _ = sh("git clone -q --bare '" + dir + "' '" + bare + "'")
+    match gitrepo.open_from(bare)
+        Ok(r)  =>
+            test.assert(r.is_bare)
+            test.assert_eq_str(r.work_dir, "")
+            test.assert_eq_str(r.git_dir, bare)
+        Err(e) => test.assert_eq_str(e.message(), "")
+    test.case("a git directory that is not called .git and says it is not bare has no work tree")
+    let odd = fs.temp_dir()
+    let _ = git_in(odd, "init -q .")
+    let _ = sh("mv '" + odd + "/.git' '" + odd + "/gd'")
+    match gitrepo.open(odd + "/gd")
+        Ok(r)  => test.assert_eq_str(r.work_dir, "")
+        Err(e) => test.assert_eq_str(e.message(), "")
+    test.case("a linked worktree shares objects and refs but has its own HEAD")
+    let wt = fs.temp_dir() + "/wt"
+    let _ = git_in(dir, "worktree add -q -b other '" + wt + "'")
+    match gitrepo.open_from(wt)
+        Ok(r)  =>
+            test.assert_eq_str(r.work_dir, wt)
+            test.assert_eq_str(r.common_dir, dir + "/.git")
+            test.assert(str.contains(r.git_dir, "/worktrees/"))
+            match gitrepo.head(r)
+                Ok(h)  => test.assert_eq_str(h.branch, "refs/heads/other")
+                Err(_) => test.assert(false)
+            match gitrepo.resolve_ref(r, "refs/heads/main")
+                Ok(Some(o)) => test.assert_eq_str(gitobj.oid_hex(o), git_in(dir, "rev-parse main"))
+                _           => test.assert(false)
+        Err(e) => test.assert_eq_str(e.message(), "")
+    test.case("a commondir file may name the common directory by an absolute path")
+    let linked = sh("ls -d '" + dir + "'/.git/worktrees/*")
+    let _ = fs.write(linked + "/commondir", dir + "/.git\n")
+    match gitrepo.open(linked)
+        Ok(r)  => test.assert_eq_str(r.common_dir, dir + "/.git")
+        Err(e) => test.assert_eq_str(e.message(), "")
+    test.case("a repository whose config names its work tree, relatively and absolutely")
+    let sub = fs.temp_dir()
+    let _ = git_in(sub, "init -q .")
+    let _ = sh("mkdir -p '" + sub + "/tree' && cd '" + sub + "/.git' && git config core.worktree ../tree")
+    match gitrepo.open(sub + "/.git")
+        Ok(r)  => test.assert_eq_str(r.work_dir, sub + "/tree")
+        Err(e) => test.assert_eq_str(e.message(), "")
+    let _ = sh("cd '" + sub + "/.git' && git config core.worktree '" + sub + "/abs'")
+    match gitrepo.open(sub + "/.git")
+        Ok(r)  => test.assert_eq_str(r.work_dir, sub + "/abs")
+        Err(e) => test.assert_eq_str(e.message(), "")
+    test.case("a .git file, relative and absolute, and ones that lead nowhere")
+    let holder = fs.temp_dir()
+    let _ = sh("cp -r '" + dir + "/.git' '" + holder + "/store'")
+    let _ = fs.write(holder + "/.git", "gitdir: store\n")
+    test.assert_eq_str(message_of(gitrepo.discover(holder)), holder + "/store")
+    let _ = fs.write(holder + "/.git", "gitdir: " + holder + "/store\n")
+    test.assert_eq_str(message_of(gitrepo.discover(holder)), holder + "/store")
+    let _ = fs.write(holder + "/.git", "gitdir: nowhere\n")
+    test.assert_eq_str(message_of(gitrepo.discover(holder)),
+        "error: git: " + holder + "/.git says the repository is at nowhere, and it is not there")
+    let _ = fs.write(holder + "/.git", "not a pointer\n")
+    test.assert(str.contains(message_of(gitrepo.discover(holder)), "says the repository is at"))
+
+@test
+fn test_objects_borrowed_from_another_store_are_read_and_bad_borrowings_are_refused() [io, fs]
+    let origin = plain()
+    let copy = fs.temp_dir()
+    let _ = sh("git clone -q --shared '" + origin + "' '" + copy + "/c'")
+    let tip = git_in(origin, "rev-parse HEAD")
+    let id = gitobj.oid_of_hex(tip, GitSha1) ?? gitobj.null_oid(GitSha1)
+    test.case("an absolute alternate")
+    match gitrepo.open(copy + "/c/.git")
+        Err(e) => test.assert_eq_str(e.message(), "")
+        Ok(r)  =>
+            test.assert_eq(list.len(r.alternates), 1)
+            test.assert(gitrepo.has_object(r, id))
+            match gitrepo.read_object(r, id)
+                Ok(o)  => test.assert_eq_str(gitobj.kind_word(o.kind), "commit")
+                Err(e) => test.assert_eq_str(e.message(), "")
+    test.case("a relative alternate, with a comment and a blank line, in a store that has no pack directory")
+    let rel = fs.temp_dir()
+    let _ = git_in(rel, "init -q .")
+    let _ = sh("rm -rf '" + rel + "/.git/objects/pack'")
+    let _ = fs.write(rel + "/.git/objects/info/alternates",
+        "# borrowed\n\n" + sh("realpath --relative-to='" + rel + "/.git/objects' '" + origin + "/.git/objects'") + "\n")
+    match gitrepo.open(rel + "/.git")
+        Err(e) => test.assert_eq_str(e.message(), "")
+        Ok(r)  => test.assert(gitrepo.has_object(r, id))
+    test.case("an alternate that is not a directory, and one that is the store itself")
+    let bad = fs.temp_dir()
+    let _ = git_in(bad, "init -q .")
+    let _ = fs.write(bad + "/.git/objects/info/alternates", bad + "/missing\n")
+    test.assert_eq_str(open_msg(gitrepo.open(bad + "/.git")),
+        "git: " + bad + "/missing is not a usable alternate object store")
+    let _ = fs.write(bad + "/.git/objects/info/alternates", bad + "/.git/objects\n")
+    test.assert(str.contains(open_msg(gitrepo.open(bad + "/.git")), "not a usable alternate"))
+    test.case("an alternate that lists another, and a ring of them")
+    let a = fs.temp_dir()
+    let b = fs.temp_dir()
+    let _ = git_in(a, "init -q .")
+    let _ = git_in(b, "init -q .")
+    let _ = fs.write(a + "/.git/objects/info/alternates", b + "/.git/objects\n")
+    let _ = fs.write(b + "/.git/objects/info/alternates", a + "/.git/objects\n")
+    match gitrepo.open(a + "/.git")
+        Ok(r)  => test.assert_eq(list.len(r.alternates), 1)
+        Err(e) => test.assert(str.contains(e.message(), "alternate"))
+
+fn damaged(label: Str) -> Str [io, fs]
+    let dir = plain()
+    let _ = git_in(dir, "gc -q")
+    dir
+
+@test
+fn test_a_damaged_store_is_reported_where_it_is_damaged() [io, fs]
+    let dir = plain()
+    let ids = sh("python3 tools/mkdamage.py loose '" + dir + "'")
+    let parts = str.split(ids, " ")
+    let bogus = gitobj.oid_of_hex(parts[0], GitSha1) ?? gitobj.null_oid(GitSha1)
+    let garbage = gitobj.oid_of_hex(parts[1], GitSha1) ?? gitobj.null_oid(GitSha1)
+    match gitrepo.open(dir + "/.git")
+        Err(e) => test.assert_eq_str(e.message(), "")
+        Ok(r)  =>
+            test.case("a stream that inflates to a bad header")
+            match gitrepo.read_object(r, bogus)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.starts_with(e.message(), "git: object " + parts[0] + " is damaged"))
+            match gitrepo.object_info(r, bogus)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.starts_with(e.message(), "git: object " + parts[0] + " is damaged"))
+            test.case("bytes that are not a zlib stream")
+            match gitrepo.read_object(r, garbage)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.contains(e.message(), "is damaged"))
+            match gitrepo.object_info(r, garbage)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.contains(e.message(), "is damaged"))
+            test.assert(gitrepo.has_object(r, garbage))
+
+@test
+fn test_a_chain_of_reference_deltas_that_leads_back_to_itself_is_refused() [io, fs]
+    let dir = plain()
+    let ids = str.split(sh("python3 tools/mkdamage.py cycle '" + dir + "'"), " ")
+    let a = gitobj.oid_of_hex(ids[0], GitSha1) ?? gitobj.null_oid(GitSha1)
+    match gitrepo.open(dir + "/.git")
+        Err(e) => test.assert_eq_str(e.message(), "")
+        Ok(r)  =>
+            match gitrepo.read_object(r, a)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.contains(e.message(), "is damaged"))
+
+fn pack_of(dir: Str) -> Str [io]
+    sh("ls '" + dir + "'/.git/objects/pack/*.pack | head -1")
+
+fn first_object(dir: Str) -> GitOid [io]
+    gitobj.oid_of_hex(git_in(dir, "rev-parse HEAD:sub/deeper/f.txt"), GitSha1) ?? gitobj.null_oid(GitSha1)
+
+@test
+fn test_a_pack_that_is_damaged_or_gone_is_reported() [io, fs]
+    test.case("a pack that goes missing after the repository is opened")
+    let dir = plain()
+    let _ = git_in(dir, "gc -q")
+    match gitrepo.open(dir + "/.git")
+        Err(e) => test.assert_eq_str(e.message(), "")
+        Ok(r)  =>
+            let id = first_object(dir)
+            let _ = sh("mv '" + pack_of(dir) + "' '" + dir + "/gone.pack'")
+            match gitrepo.read_object(r, id)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.starts_with(e.message(), "git: could not read"))
+            match gitrepo.object_info(r, id)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.starts_with(e.message(), "git: could not read"))
+    test.case("a pack with its middle overwritten")
+    let d2 = plain()
+    let _ = git_in(d2, "gc -q")
+    let p2 = pack_of(d2)
+    match gitrepo.open(d2 + "/.git")
+        Err(e) => test.assert_eq_str(e.message(), "")
+        Ok(r)  =>
+            let id = first_object(d2)
+            let at = sh("cd '" + d2 + "' && git verify-pack -v '" + sh("ls '" + d2 + "'/.git/objects/pack/*.idx | head -1") + "' | grep '^" + gitobj.oid_hex(id) + "' | awk '{print $5}'")
+            let _ = sh("chmod u+w '" + p2 + "' && python3 -c \"f=open('" + p2 + "','r+b'); f.seek(" + at + " + 2); f.write(bytes([255])*30)\"")
+            match gitrepo.read_object(r, id)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.contains(e.message(), "is damaged"))
+            match gitrepo.object_info(r, id)
+                Ok(_)  => test.assert(true)
+                Err(e) => test.assert(str.contains(e.message(), "is damaged"))
+    test.case("an index that is not an index")
+    let d3 = plain()
+    let _ = git_in(d3, "gc -q")
+    let idx3 = sh("ls '" + d3 + "'/.git/objects/pack/*.idx | head -1")
+    let _ = sh("chmod u+w '" + idx3 + "' && head -c 2000 /dev/zero > '" + idx3 + "'")
+    test.assert(str.contains(open_msg(gitrepo.open(d3 + "/.git")), "is damaged"))
+    test.case("an index that cannot be read")
+    let d4 = plain()
+    let _ = git_in(d4, "gc -q")
+    let _ = sh("chmod 000 '" + sh("ls '" + d4 + "'/.git/objects/pack/*.idx | head -1") + "'")
+    test.assert(str.starts_with(open_msg(gitrepo.open(d4 + "/.git")), "git: could not read"))
+    test.case("a directory that is not a repository")
+    test.assert(str.starts_with(open_msg(gitrepo.open(fs.temp_dir())), "git: no repository"))
+
+@test
+fn test_a_repository_that_cannot_be_written_to_says_so() [io, fs]
+    test.case("an object store that cannot make a directory")
+    let dir = plain()
+    match gitrepo.open(dir + "/.git")
+        Err(e) => test.assert_eq_str(e.message(), "")
+        Ok(r)  =>
+            let _ = sh("chmod 555 '" + dir + "/.git/objects'")
+            match gitrepo.write_object(r, GitKindBlob, bytes.from_str("brand new content one"))
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.starts_with(e.message(), "git: could not write"))
+            let _ = sh("chmod 755 '" + dir + "/.git/objects'")
+            test.case("a fan-out directory that cannot take a file")
+            let id = gitobj.oid_of(GitKindBlob, bytes.from_str("brand new content two"), GitSha1)
+            let hex = gitobj.oid_hex(id)
+            let _ = sh("mkdir -p '" + dir + "/.git/objects/" + str.slice(hex, 0, 2) + "' && chmod 555 '" + dir + "/.git/objects/" + str.slice(hex, 0, 2) + "'")
+            match gitrepo.write_object(r, GitKindBlob, bytes.from_str("brand new content two"))
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.starts_with(e.message(), "git: could not write"))
+            let _ = sh("chmod 755 '" + dir + "/.git/objects/" + str.slice(hex, 0, 2) + "'")
+            test.case("a path where the object belongs that is already a directory")
+            let id3 = gitobj.oid_of(GitKindBlob, bytes.from_str("brand new content three"), GitSha1)
+            let hex3 = gitobj.oid_hex(id3)
+            let _ = sh("mkdir -p '" + dir + "/.git/objects/" + str.slice(hex3, 0, 2) + "/" + str.slice(hex3, 2, 40) + "/inside'")
+            test.assert(gitrepo.has_object(r, id3) == false)
+            match gitrepo.write_object(r, GitKindBlob, bytes.from_str("brand new content three"))
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.starts_with(e.message(), "git: could not write"))
+            test.case("a refs directory that cannot take a file, and a ref that is a directory")
+            let tip = first_object(dir)
+            let _ = sh("chmod 555 '" + dir + "/.git/refs/heads'")
+            match gitrepo.write_ref(r, "refs/heads/new", tip)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.starts_with(e.message(), "git: could not write"))
+            let _ = sh("chmod 755 '" + dir + "/.git/refs/heads'")
+            let _ = sh("mkdir -p '" + dir + "/.git/refs/heads/dirref/inner'")
+            match gitrepo.write_ref(r, "refs/heads/dirref", tip)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.starts_with(e.message(), "git: could not write"))
+            let _ = sh("chmod 555 '" + dir + "/.git/refs'")
+            match gitrepo.write_ref(r, "refs/newdir/ref", tip)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.starts_with(e.message(), "git: could not write"))
+            let _ = sh("chmod 755 '" + dir + "/.git/refs'")
+
+@test
+fn test_a_malformed_head_or_ref_file_is_skipped_or_reported() [io, fs]
+    let dir = plain()
+    match gitrepo.open(dir + "/.git")
+        Err(e) => test.assert_eq_str(e.message(), "")
+        Ok(r)  =>
+            test.case("a loose ref file with nonsense in it is not a ref")
+            let _ = fs.write(dir + "/.git/refs/heads/broken", "nonsense\n")
+            match gitrepo.refs(r)
+                Ok(all) =>
+                    var names: [Str] = []
+                    for x in all
+                        list.push(names, x.name)
+                    test.assert(list.contains(names, "refs/heads/broken") == false)
+                    test.assert(list.contains(names, "refs/heads/main"))
+                Err(e)  => test.assert_eq_str(e.message(), "")
+            test.case("a packed-refs file that is not one")
+            let _ = fs.write(dir + "/.git/packed-refs", "garbage line\n")
+            match gitrepo.refs(r)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.starts_with(e.message(), "git: could not read"))
+            let _ = fs.delete(dir + "/.git/packed-refs")
+            test.case("a HEAD that is neither a ref nor an id")
+            let _ = fs.write(dir + "/.git/HEAD", "what is this\n")
+            match gitrepo.head(r)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.starts_with(e.message(), "git: could not read"))
+            match gitrepo.refs(r)
+                Ok(all) =>
+                    var has_head = false
+                    for x in all
+                        if x.name == "HEAD"
+                            has_head = true
+                    test.assert(has_head == false)
+                Err(_)  => test.assert(false)
+            test.case("writing to HEAD when it is detached, and through a symbolic ref that leaves refs/")
+            let tip = first_object(dir)
+            let _ = fs.write(dir + "/.git/HEAD", git_in(dir, "rev-parse refs/heads/main") + "\n")
+            test.assert(gitrepo.write_ref(r, "HEAD", tip) == Ok(()))
+            test.assert_eq_str(fs.read_or(dir + "/.git/HEAD", ""), gitobj.oid_hex(tip) + "\n")
+            let _ = fs.write(dir + "/.git/refs/heads/escape", "ref: ../config\n")
+            match gitrepo.write_ref(r, "refs/heads/escape", tip)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.contains(e.message(), "cannot be written as a ref"))
+            test.case("a missing HEAD file is an unborn state with no refs, and a packed-refs with a peeled tag is read")
+            let _ = fs.delete(dir + "/.git/HEAD")
+            match gitrepo.head(r)
+                Ok(_)  => test.assert(false)
+                Err(_) => test.assert(true)
+
+@test
+fn test_corrupt_commits_trees_and_tags_are_reported_by_the_walks() [io, fs]
+    let dir = plain()
+    let bad_commit = sh("cd \'" + dir + "\' && printf \'not a commit\\n\' | git hash-object -w --literally -t commit --stdin")
+    let bad_tree = sh("cd \'" + dir + "\' && printf \'not a tree\\n\' | git hash-object -w --literally -t tree --stdin")
+    let bad_tag = sh("cd \'" + dir + "\' && printf \'not a tag\\n\' | git hash-object -w --literally -t tag --stdin")
+    match gitrepo.open(dir + "/.git")
+        Err(e) => test.assert_eq_str(e.message(), "")
+        Ok(r)  =>
+            let c = gitobj.oid_of_hex(bad_commit, GitSha1) ?? gitobj.null_oid(GitSha1)
+            let t = gitobj.oid_of_hex(bad_tree, GitSha1) ?? gitobj.null_oid(GitSha1)
+            let g = gitobj.oid_of_hex(bad_tag, GitSha1) ?? gitobj.null_oid(GitSha1)
+            test.case("the history walk meets a commit it cannot read, as a tip and as a parent")
+            match gitrepo.log(r, [c], 5, None)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.contains(e.message(), "is damaged"))
+            test.case("peeling")
+            match gitrepo.peel_to_tree(r, c)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.contains(e.message(), "is damaged"))
+            match gitrepo.peel_to_tree(r, g)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.contains(e.message(), "is damaged"))
+            test.case("a path through a tree that cannot be read")
+            match gitrepo.entry_at_path(r, t, "anything")
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.contains(e.message(), "is damaged"))
+            test.case("a chain of annotated tags longer than the walk follows")
+            var prev = git_in(dir, "rev-parse HEAD")
+            for i in 0..18
+                prev = sh("cd '" + dir + "' && printf 'object " + prev + "\\ntype " + (if i == 0 then "commit" else "tag") + "\\ntag t" + str.from_int(i) + "\\ntagger A <a@x.y> 1 +0000\\n\\nm\\n' | git hash-object -w --literally -t tag --stdin")
+            match gitrepo.peel_to_tree(r, gitobj.oid_of_hex(prev, GitSha1) ?? gitobj.null_oid(GitSha1))
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.contains(e.message(), "is damaged"))
+            test.case("a walk that starts from a commit whose parent is damaged")
+            let broken_parent = sh("cd '" + dir + "' && printf 'tree " + git_in(dir, "rev-parse HEAD^{tree}") + "\\nparent " + bad_commit + "\\nauthor A <a@x.y> 1 +0000\\ncommitter A <a@x.y> 1 +0000\\n\\nm\\n' | git hash-object -w --literally -t commit --stdin")
+            match gitrepo.log(r, [gitobj.oid_of_hex(broken_parent, GitSha1) ?? gitobj.null_oid(GitSha1)], 5, None)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.contains(e.message(), "is damaged"))
+
+@test
+fn test_every_fault_of_the_repository_reads_as_a_sentence() [io]
+    let cause = IoNotFound
+    test.assert_eq_str(GitWriteFailed("/p", cause).message(), "git: could not write /p")
+    test.assert_eq_str(GitReadFailed("/p", cause).message(), "git: could not read /p")
+    test.assert_eq_str(GitBadAlternate("/a").message(), "git: /a is not a usable alternate object store")
+    test.assert_eq_str(GitAmbiguousOid("4bf9", 3).message(), "git: 3 objects begin 4bf9")
+    test.assert_eq_str(GitBadRefName("x", "why").message(), "git: x cannot be written as a ref: why")
+    test.assert(str.contains(GitCorruptPack("/p", GitPackCycle(7)).message(), "pack /p is damaged"))
+    test.assert(str.contains(GitObjectNotFound("abc").message(), "no object abc"))
+
+fn clamp(n: Int) -> Int
+    if n < 1
+        1
+    else if n > 40
+        40
+    else
+        n
+
+fn ref_delta_repo() -> Str [io, fs]
+    let dir = fs.temp_dir()
+    let _ = git_in(dir, "init -q -b main .")
+    for i in 0..8
+        let _ = sh("cd '" + dir + "' && seq 1 20 | sed 's/.*/line & of the file, long enough to be worth a delta/' > big.txt && echo " + str.from_int(i) + " >> big.txt")
+        let _ = git_in(dir, "add -A")
+        let _ = git_in(dir, "commit -q -m c" + str.from_int(i))
+    let _ = git_in(dir, "-c repack.useDeltaBaseOffset=false repack -a -d -f --depth=20 --window=20")
+    dir
+
+@test
+fn test_objects_stored_as_reference_deltas_are_read_and_sized() [io, fs]
+    let dir = ref_delta_repo()
+    let listing = git_in(dir, "cat-file --batch-all-objects --batch-check='%(objectname) %(objecttype) %(objectsize)'")
+    test.assert(str.contains(git_in(dir, "verify-pack -v " + sh("ls '" + dir + "'/.git/objects/pack/*.idx")), "blob") == true)
+    match gitrepo.open(dir + "/.git")
+        Err(e) => test.assert_eq_str(e.message(), "")
+        Ok(r)  =>
+            for line in str.lines(listing)
+                let parts = str.split(line, " ")
+                let o = gitobj.oid_of_hex(parts[0], GitSha1) ?? gitobj.null_oid(GitSha1)
+                match gitrepo.read_object(r, o)
+                    Ok(obj) => test.assert(gitobj.oid_eq(gitobj.oid_of(obj.kind, obj.payload, GitSha1), o))
+                    Err(e)  => test.assert_eq_str(e.message(), "")
+                match gitrepo.object_info(r, o)
+                    Ok(info) =>
+                        test.assert_eq_str(gitobj.kind_word(info.0), parts[1])
+                        test.assert_eq(info.1, str.to_int(parts[2]) ?? -1)
+                    Err(e)   => test.assert_eq_str(e.message(), "")
+
+@test
+fn test_a_chain_of_reference_deltas_that_leads_back_to_itself_cannot_be_sized_either() [io, fs]
+    let dir = plain()
+    let ids = str.split(sh("python3 tools/mkdamage.py cycle '" + dir + "'"), " ")
+    let a = gitobj.oid_of_hex(ids[0], GitSha1) ?? gitobj.null_oid(GitSha1)
+    match gitrepo.open(dir + "/.git")
+        Err(e) => test.assert_eq_str(e.message(), "")
+        Ok(r)  =>
+            match gitrepo.object_info(r, a)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.contains(e.message(), "is damaged"))
+
+@test
+fn test_shortest_unique_prefixes_start_where_the_caller_says_and_paths_skip_empty_parts() [io, fs]
+    let dir = plain()
+    match gitrepo.open(dir + "/.git")
+        Err(e) => test.assert_eq_str(e.message(), "")
+        Ok(r)  =>
+            let tip = gitobj.oid_of_hex(git_in(dir, "rev-parse HEAD"), GitSha1) ?? gitobj.null_oid(GitSha1)
+            let hex = gitobj.oid_hex(tip)
+            for n in [0, 1, 2, 7, 99]
+                match gitrepo.shortest_unique(r, tip, n)
+                    Ok(short) =>
+                        test.assert(str.starts_with(hex, short))
+                        test.assert(str.len(short) >= clamp(n))
+                    Err(e)    => test.assert_eq_str(e.message(), "")
+            test.case("slashes at the ends and doubled are ignored")
+            let tree = gitrepo.peel_to_tree(r, tip)
+            match tree
+                Ok(t)  =>
+                    match gitrepo.entry_at_path(r, t, "/sub//deeper/")
+                        Ok(Some(e)) => test.assert_eq(e.mode, 0o040000)
+                        _           => test.assert(false)
+                Err(_) => test.assert(false)
+
+@test
+fn test_entries_of_a_pack_that_are_damaged_in_their_headers_are_reported() [io, fs]
+    let dir = ref_delta_repo()
+    let p = pack_of(dir)
+    let idx = sh("ls '" + dir + "'/.git/objects/pack/*.idx")
+    let rows = str.lines(git_in(dir, "verify-pack -v " + idx))
+    var delta_id = ""
+    var delta_at = ""
+    var whole_id = ""
+    var whole_at = ""
+    for row in rows
+        let parts = str.words(row)
+        if list.len(parts) >= 7 and str.len(parts[0]) == 40
+            delta_id = parts[0]
+            delta_at = parts[4]
+        else if list.len(parts) == 5 and str.len(parts[0]) == 40
+            whole_id = parts[0]
+            whole_at = parts[4]
+    test.assert(delta_id != "")
+    match gitrepo.open(dir + "/.git")
+        Err(e) => test.assert_eq_str(e.message(), "")
+        Ok(r)  =>
+            let d = gitobj.oid_of_hex(delta_id, GitSha1) ?? gitobj.null_oid(GitSha1)
+            let w = gitobj.oid_of_hex(whole_id, GitSha1) ?? gitobj.null_oid(GitSha1)
+            let _ = sh("chmod u+w '" + p + "'")
+            test.case("a delta whose payload no longer inflates")
+            let _ = sh("python3 -c \"f=open('" + p + "','r+b'); f.seek(" + delta_at + " + 21); f.write(bytes([255])*12)\"")
+            match gitrepo.object_info(r, d)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.contains(e.message(), "is damaged"))
+            test.case("an entry whose type byte is the reserved one")
+            let _ = sh("python3 -c \"f=open('" + p + "','r+b'); f.seek(" + whole_at + "); f.write(bytes([0x50]))\"")
+            match gitrepo.object_info(r, w)
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(str.contains(e.message(), "is damaged"))

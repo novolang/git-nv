@@ -5,6 +5,55 @@ All notable changes to git-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.0 — 2026-10-30
+
+Every function is implemented, and each answer is compared with the `git`
+program in the tests.
+
+- The object, pack, ref and index modules, and the ignore grammar and the blob
+  diff, are git-core-nv's. This package depends on `git-core-nv ^0.1.0` and
+  no longer carries copies. `gitignore` and `gitdiff` replace the names that
+  were in `gitwork`: `parse_gitignore`, `gitignore_matches`,
+  `gitignore_reason`, `diff_blobs`, `similarity` and `paths_to_rehash`.
+- `flate-nv` moves to `^0.1.0`.
+
+Changes to the signatures:
+
+- `GitRepo` gains `common_dir`, the directory that holds the objects and the
+  shared refs. It is `git_dir` except in a linked worktree.
+- `GitPackFile` gains `index_bytes`, the bytes of the `.idx`.
+- `GitRepoFault` gains `GitBadRefName` and `GitCorruptIndex`.
+- `discover`, `open_from`, `status` and `is_clean` declare `[fs, io]`: they read
+  `GIT_CEILING_DIRECTORIES`, and `status` opens a checked-out submodule.
+  `blame` declares `[fs, io]` for the same reason.
+- `ls_refs`, `fetch` and `capabilities` declare `[io, net, time, async]`, the
+  row of the standard library's HTTP client.
+
+Behaviour the interface left open, now fixed:
+
+- A repository is found by climbing to the root or to a directory named in
+  `GIT_CEILING_DIRECTORIES`. The standard library reports no device number, so a
+  change of filesystem does not stop the climb.
+- `status` compares the size, the mode and the modification time of a file with
+  the index, and reads the file when they differ or the index is no older than
+  the file. The standard library reports no inode, owner or change time.
+- A file that was replaced by a directory is deleted. A submodule is modified
+  when the HEAD of its checked-out repository is not the commit the index names.
+- `untracked` answers the untracked files in the order git lists them, and a
+  directory that holds another repository as one entry ending in a slash.
+- Renames pair identical files first, preferring the same name, and the rest by
+  similarity, best first.
+- `log` takes the commit with the latest committer time next, and the earlier
+  one found first when two are equal, as git does.
+- `blame` follows a line to the first parent that holds it, and a file through a
+  rename of at least the default similarity.
+
+Known differences from git:
+
+- The SHA-1 is the plain one, not the collision-detecting variant.
+- The index timestamp is compared in whole seconds.
+- Content filters, `core.excludesFile` and `.gitattributes` are not read.
+
 ## 0.0.4 — 2026-10-25
 
 A file that names a sibling module's type, function or constant now has the `use` line for that module (E2033, E2003).  No signature and no behaviour changed.

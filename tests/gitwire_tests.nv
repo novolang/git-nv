@@ -161,13 +161,13 @@ fn test_a_credential_is_a_header_value_the_caller_built() [io]
 // The two rows that reach a server, named with the `[net]` they declare.
 // A suite cannot assert what a forge answers, so these are compiled
 // rather than run — and that they are only two is the disclosure.
-fn ask(r: GitRemote) -> Result<GitCapabilities, GitWireFault> [net]
+fn ask(r: GitRemote) -> Result<GitCapabilities, GitWireFault> [io, net, time, async]
     gitwire.capabilities(r)
 
-fn list_tags(r: GitRemote) -> Result<[GitRemoteRef], GitWireFault> [net]
+fn list_tags(r: GitRemote) -> Result<[GitRemoteRef], GitWireFault> [io, net, time, async]
     gitwire.ls_refs(r, ["refs/tags/"], true)
 
-fn get_pack(r: GitRemote, want: GitOid) -> Result<GitFetched, GitWireFault> [net]
+fn get_pack(r: GitRemote, want: GitOid) -> Result<GitFetched, GitWireFault> [io, net, time, async]
     gitwire.fetch(r, [want], [], 1)
 
 fn channel(buf: Bytes, p: GitPacket) -> Int
