@@ -452,10 +452,10 @@ fn pair_renames(r: GitRepo, raw: [RawChange],
         match (raw[i].before, raw[i].after)
             (Some(x), None) =>
                 if type_of(x.mode) != 0o160000
-                    list.push(deleted, Side { index: i, entry: copy_flat(x) })
+                    list.push(deleted, Side { index: i, entry: x })
             (None, Some(y)) =>
                 if type_of(y.mode) != 0o160000
-                    list.push(added, Side { index: i, entry: copy_flat(y) })
+                    list.push(added, Side { index: i, entry: y })
             _               => ()
     var used_old = HashSet.new()
     var used_new = HashSet.new()
@@ -823,13 +823,6 @@ fn append_all(var out: [RawChange], more: [RawChange])
 fn append_flat(var out: [FlatEntry], more: [FlatEntry])
     for c in more
         list.push(out, c)
-
-// workaround(a-field-passed-from-an-optional-bound-by-coalesce-is-emptied-in-the-source-list): the entry is copied out, because passing a field of one read from an optional empties it in the list
-fn copy_flat(x: FlatEntry) -> FlatEntry
-    FlatEntry { path: x.path, mode: x.mode, oid: copy_oid(x.oid) }
-
-fn copy_oid(o: GitOid) -> GitOid
-    GitOid { bytes: list.clone(o.bytes), algo: o.algo }
 
 // A submodule is as modified as the commit its own HEAD is at, when it has been checked out.
 fn submodule_change(e: GitIndexEntry, full: Str) -> GitChange

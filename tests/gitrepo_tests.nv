@@ -17,8 +17,6 @@
 
 use std.test
 use gitrepo
-use gitobj
-use gitref
 
 @test
 fn test_a_missing_repository_says_where_it_looked() [io]

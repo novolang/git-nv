@@ -11,7 +11,6 @@ use std.list
 use std.process
 use std.str
 use gitobj
-use gitref
 use gitindex
 use gitrepo
 

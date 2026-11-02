@@ -21,7 +21,6 @@
 use std.test
 use std.str
 use gitwire
-use gitobj
 
 @test
 fn test_a_packets_length_includes_its_own_four_digits() [io]
