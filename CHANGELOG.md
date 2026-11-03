@@ -54,6 +54,12 @@ Known differences from git:
 - The index timestamp is compared in whole seconds.
 - Content filters, `core.excludesFile` and `.gitattributes` are not read.
 
+This release requires novo 0.23.0 or later.
+
+## 0.0.5 — 2026-10-28
+
+The dependency requirement is raised: `flate-nv` from ^0.0.2 to ^0.0.4.  The newest version of each builds with no migration warning under the 0.22.0 compiler, and the older one drew E2050, E2052 or E2055 warnings into this package's build.  No signature and no behaviour changed.
+
 ## 0.0.4 — 2026-10-25
 
 A file that names a sibling module's type, function or constant now has the `use` line for that module (E2033, E2003).  No signature and no behaviour changed.
