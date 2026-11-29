@@ -5,6 +5,13 @@ All notable changes to git-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-11-29
+
+### Changed
+
+- The private `hex_val` of `gitwire` is `ascii.hex_value`, 9 lines.  No signature or answer of the package changed.
+- The toolchain floor is 0.26.3, the release that has these calls.
+
 ## 0.1.0 — 2026-10-30
 
 Every function is implemented, and each answer is compared with the `git`

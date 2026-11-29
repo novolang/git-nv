@@ -427,7 +427,7 @@ pub fn read_pkt(buf: Bytes, at: Int) -> Result<?GitPacket, GitWireFault> []
         return Ok(None)
     var len = 0
     for i in 0..4
-        let d = hex_val(bytes.byte_at(buf, at + i) ?? 0)
+        let d = ascii.hex_value(bytes.byte_at(buf, at + i) ?? 0)
         if d < 0
             return Err(GitWireBadPacket(at))
         len = len * 16 + d
@@ -560,15 +560,6 @@ fn hex4(n: Int) -> Str
     let digits = "0123456789abcdef"
     str.slice(digits, n / 4096 % 16, n / 4096 % 16 + 1) + str.slice(digits, n / 256 % 16, n / 256 % 16 + 1)
         + str.slice(digits, n / 16 % 16, n / 16 % 16 + 1) + str.slice(digits, n % 16, n % 16 + 1)
-
-fn hex_val(b: Int) -> Int
-    if b >= '0' and b <= '9'
-        return b - '0'
-    if b >= 'a' and b <= 'f'
-        return b - 'a' + 10
-    if b >= 'A' and b <= 'F'
-        return b - 'A' + 10
-    -1
 
 fn status_advice(status: Int) -> Str
     if status == 401 or status == 403
