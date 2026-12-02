@@ -5,6 +5,18 @@ All notable changes to git-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.2 — 2026-12-02
+
+### Changed
+
+- Internal: `gitwork.find_flat` calls `list.binary_search_by` in place of a hand-written loop. The flat entries are sorted by path and hold each path once, so the answer is that of the loop. No public signature and no answer changed.
+
+### Known
+
+- `tests/gitwork_edge_tests.nv` case "the same size and the same time but other content" fails on about one run in five, with or without this release: the test sets a file's mtime and then asks git for the status, and the answer depends on the second boundary the run crosses.
+
+This release requires novo 0.26.10 or later.
+
 ## 0.1.1 — 2026-11-29
 
 ### Changed

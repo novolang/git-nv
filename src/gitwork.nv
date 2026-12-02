@@ -564,17 +564,9 @@ fn staged_with(r: GitRepo, loaded: GitLoadedIndex,
     entries_of(r, raw, ro, true)
 
 fn find_flat(xs: [FlatEntry], p: Str) -> ?FlatEntry
-    var lo = 0
-    var hi = list.len(xs)
-    while lo < hi
-        let mid = (lo + hi) / 2
-        if xs[mid].path == p
-            return Some(xs[mid])
-        if xs[mid].path < p
-            lo = mid + 1
-        else
-            hi = mid
-    None
+    match list.binary_search_by(xs, flat => (if flat.path < p then -1 elif flat.path == p then 0 else 1))
+        Some(i) => Some(xs[i])
+        None    => None
 
 // The index against the working tree, for the paths the index tracks.
 fn unstaged_changes(r: GitRepo, loaded: GitLoadedIndex) -> Result<[GitStatusEntry], GitRepoFault>

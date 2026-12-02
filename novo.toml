@@ -1,7 +1,7 @@
 [package]
 name        = "git-nv"
 license     = "Apache-2.0"
-version     = "0.1.1"
+version     = "0.1.2"
 description = "Git plumbing without libgit2: the four object types to and from bytes under either hash, loose objects and packfiles with delta resolution as readers over ranges of a caller's bytes, refs and packed-refs, the index file, and the porcelain a tool needs — status, log, diff and blame — over the standard library's filesystem, with the smart HTTP protocol as a client."
 
 # `license` sits immediately after the name, before any value that could
@@ -23,7 +23,7 @@ category    = "tooling"
 tags        = ["git", "packfile", "object-store", "refs", "plumbing", "smart-http"]
 repository  = "https://github.com/novolang/git-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.26.3"
+novo        = ">= 0.26.10"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
